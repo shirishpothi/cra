@@ -1,13 +1,11 @@
 import AppKit
 import SwiftUI
 
-/// Arc's Max pane (Arc 1.171, Settings ▸ Max): one card, a row per feature with a picture in a
-/// white frame, its name, what it does and a switch, and a line under the card about where the
-/// data goes. Cra's features run on the Mac's own Apple Intelligence model, so that line says
-/// the model sends nothing (and, with Instant Links on, that its searches go to the search engine),
-/// or, while Apple Intelligence can't run, why and how to turn it on.
+/// Max uses one provider across the Mac app, including automatic features.
 struct MaxPane: View {
     @Environment(SidebarStore.self) private var store
+    @AppStorage(MaxProvider.key) private var provider = MaxProvider.apple
+    @State private var pending: MaxProvider?
     private var service: TidyTabsService { TidyTabsService.shared }
     private var notifier: PageWatchNotifier { PageWatchNotifier.shared }
     /// Max's mark in Arc's tile: Apple's, or sparkles before macOS 15.1.
@@ -21,10 +19,24 @@ struct MaxPane: View {
             VStack(alignment: .leading, spacing: 0) {
                 MaxBanner()
                 VStack(alignment: .leading, spacing: 0) {
-                    SettingsBlurb("Let Cra do more for you with Max, so you can do less. Power up your browsing with Apple Intelligence on this Mac and spend time on the things that matter — on or off screen.")
+                    SettingsBlurb("Choose how Max handles requests from all enabled features, including automatic ones.")
                         .padding(.top, 20)
-                    // Arc's "Enable Max" with its button: Turn On All / Turn On Max / Turn Off Max, by how many are on.
                     SettingsCard {
+                        SettingsCardRow {
+                            Text("Max provider")
+                        } trailing: {
+                            Picker("Max provider", selection: Binding(get: { provider }, set: { choice in
+                                guard choice != provider else { return }
+                                if choice == .apple { service.changeProvider(to: choice) }
+                                else { pending = choice }
+                            })) {
+                                ForEach(MaxProvider.allCases) { option in
+                                    Text(option.rawValue).tag(option)
+                                }
+                            }
+                            .labelsHidden().fixedSize()
+                        }
+                        SettingsCardDivider()
                         SettingsCardRow {
                             HStack(spacing: 10) {
                                 Image(systemName: MaxPane.glyph).font(.system(size: 11, weight: .semibold)).foregroundStyle(.white)
@@ -139,7 +151,7 @@ struct MaxPane: View {
                     if store.settings.notifyMe, available {
                         NotifyMeWatchList().padding(.top, 14)
                     }
-            MaxFooter(status: service.status, instantLinks: store.settings.instantLinks, chatGPT: store.settings.chatGPTInCommandBar) { service.openSystemSettings() }
+            MaxFooter(provider: provider, status: service.status, instantLinks: store.settings.instantLinks, chatGPT: store.settings.chatGPTInCommandBar) { service.openSystemSettings() }
                 .padding(.top, 14)
                 }
                 .padding(.horizontal, SettingsMetrics.paneInset)
@@ -147,6 +159,12 @@ struct MaxPane: View {
             }
         }
         .scrollIndicators(.automatic)
+        .alert(item: $pending) { choice in
+            Alert(title: Text("Use \(choice.rawValue) for Max?"),
+                  message: Text("Enabled features can automatically send page text, questions, watch conditions, tab and folder titles, searches and download details to \(choice.rawValue) through its signed-in CLI. This includes folder icon suggestions. Your account’s usage limits and charges may apply."),
+                  primaryButton: .default(Text("Use \(choice.rawValue)")) { service.changeProvider(to: choice) },
+                  secondaryButton: .cancel())
+        }
         // Coming back from System Settings brings Cra to the front, which reads the status again;
         // a model still downloading gets there without that.
         .task {
@@ -161,32 +179,36 @@ struct MaxPane: View {
 /// Under the card, where Arc says Max sends data to its AI partners: what runs where, or why it
 /// can't and the way to System Settings ▸ Apple Intelligence & Siri.
 private struct MaxFooter: View {
+    let provider: MaxProvider
     let status: TidyTabsService.Status
+    private var explanation: String {
+        if provider == .apple || status == .needsNewerMacOS { return status.explanation }
+        if status != .available { return "Install the \(provider.rawValue) CLI and sign in to use it with Max." }
+        return "Max sends requests to \(provider.rawValue), including automatic requests. Sign in through its CLI. Usage limits and charges may apply."
+    }
     let instantLinks: Bool
     let chatGPT: Bool
     let openSettings: () -> Void
 
     var body: some View {
         VStack(spacing: 3) {
-            Text(status.explanation)
+            Text(explanation)
                 .font(.system(size: 12)).foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
                 .fixedSize(horizontal: false, vertical: true)
-            // The searches Instant Links makes are the one thing that leaves the Mac.
             if status == .available, instantLinks {
                 Text("Instant Links sends what it searches for to your search engine, as a search would.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            // Arc says Max sends data to its AI partners; here only what you ask ChatGPT leaves, to its site.
             if chatGPT {
                 Text("ChatGPT in the Command Bar sends what you ask to chatgpt.com, as opening the page would.")
                     .font(.system(size: 12)).foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            if status.canOpenSettings {
+            if provider == .apple, status.canOpenSettings {
                 Button(action: openSettings) {
                     Text("Turn on Apple Intelligence in System Settings").font(.system(size: 12)).underline()
                 }

@@ -9,7 +9,7 @@ xcrun swiftc -swift-version 5 -emit-module -emit-object -parse-as-library -modul
   Tests/LinkSummarySupport/CraCEF.swift -emit-module-path "$TEST_DIR/CraCEF.swiftmodule" -o "$TEST_DIR/CraCEF.o"
 xcrun swiftc -swift-version 5 -parse-as-library ${CRA_TEST_SWIFTC_FLAGS:-} "${CRACORE[@]}" -I "$TEST_DIR" \
   "$TEST_DIR/CraCEF.o" Sources/Cra/Services/Scheduler.swift Tests/Support/ManualScheduler.swift \
-  Sources/Cra/Services/LinkSummaryFetch.swift Sources/Cra/Services/LinkSummaryImageFetch.swift Sources/Cra/Services/LinkSummaryService.swift Sources/Cra/UI/LinkSummaryPreview.swift Sources/Cra/UI/LinkSummaryShareImage.swift \
+  Sources/Cra/Services/LinkSummaryFetch.swift Sources/Cra/Services/LinkSummaryImageFetch.swift Sources/Cra/Services/MaxProvider.swift Sources/Cra/Services/LinkSummaryService.swift Sources/Cra/UI/LinkSummaryPreview.swift Sources/Cra/UI/LinkSummaryShareImage.swift \
   Tests/LinkSummarySupport/ModelAvailability.swift Tests/LinkSummaryFetchTests.swift Tests/LinkSummaryServiceTests.swift -o "$TEST_DIR/link-summary-service-tests"
 "$TEST_DIR/link-summary-service-tests"
 [ -z "${CRA_TEST_KEEP:-}" ] || cp "$TEST_DIR/link-summary-service-tests" "$CRA_TEST_KEEP/"
