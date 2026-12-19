@@ -207,7 +207,7 @@ struct DesignSidebarPage: View {
                 // Discussion #915, not in Arc: emoji, Replace Folder and Apple Intelligence's suggestions in a folder's
                 // Change Icon… (FolderIconLook, FolderIconSuggestion).
                 SettingsSwitchRow("More folder icons",
-                                  detail: "A folder’s Change Icon… offers emoji too, and its icon can take the folder’s place instead of sitting inside it. With Apple Intelligence on, it suggests symbols that fit the folder’s name and tabs.",
+                                  detail: "A folder’s Change Icon… offers emoji too, and its icon can take the folder’s place instead of sitting inside it. With a Max provider available, it suggests symbols that fit the folder’s name and tabs.",
                                   isOn: $store.settings.moreFolderIcons) { SettingsArt.moreFolderIcons }
             }
 
