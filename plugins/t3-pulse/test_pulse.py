@@ -12,10 +12,10 @@ class SnapshotTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp, patch.object(pulse, "DATA", Path(tmp)), patch.object(pulse, "KEY", "test"):
             db = sqlite3.connect(Path(tmp) / "statev2.sqlite")
             db.executescript("""
-                CREATE TABLE orchestration_v2_projection_threads(thread_id,title,project_id,archived_at,deleted_at);
+                CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT,title,project_id,archived_at,deleted_at);
                 CREATE TABLE projection_projects(project_id,title);
-                CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id,ordinal,status,requested_at,completed_at,provider);
-                CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id,node_id,status,kind);
+                CREATE TABLE orchestration_v2_projection_runs(run_id,thread_id TEXT,ordinal,status,requested_at,completed_at,provider);
+                CREATE TABLE orchestration_v2_projection_runtime_requests(thread_id TEXT,node_id,status,kind);
                 CREATE TABLE orchestration_v2_projection_nodes(node_id,run_id);
                 INSERT INTO orchestration_v2_projection_threads VALUES(1,'<script>',1,NULL,NULL);
                 INSERT INTO orchestration_v2_projection_runs VALUES(1,1,1,'running','2025-01-01T00:00:00Z',NULL,'test');
