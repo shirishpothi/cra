@@ -2,6 +2,8 @@
 import os
 import plistlib
 import secrets
+import shlex
+import time
 import shutil
 import subprocess
 import sys
@@ -25,7 +27,15 @@ shutil.copyfile(root / "pulse.py", helper / "pulse.py")
 for file in (root / "plugin").iterdir():
     if file.suffix in {".js", ".svg", ".json"}:
         (plugin / file.name).write_text(file.read_text().replace("__KEY__", key.read_text().strip()))
-agent.write_bytes(plistlib.dumps(dict(Label=label, ProgramArguments=[sys.executable, str(helper / "pulse.py")],
+launcher = helper / "T3 Pulse"
+launcher.write_text("#!/bin/sh\nexec " + shlex.quote(sys.executable) + ' "$@"\n')
+launcher.chmod(0o700)
+grouped = support / "Background Helpers/T3 Jobs" / agent.name
+if grouped.is_file():
+    print("Updated the grouped T3 Pulse helper. Changes take effect at its next restart.")
+    sys.exit(0)
+agent.write_bytes(plistlib.dumps(dict(Label=label, ProgramArguments=[str(launcher), str(helper / "pulse.py")],
                                      RunAtLoad=True, KeepAlive=True, ProcessType="Background")))
 subprocess.run(["launchctl", "bootout", f"{domain}/{label}"], stderr=subprocess.DEVNULL)
+time.sleep(1)
 subprocess.run(["launchctl", "bootstrap", domain, str(agent)], check=True)

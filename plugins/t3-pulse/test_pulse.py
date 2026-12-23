@@ -10,6 +10,8 @@ import pulse
 class SnapshotTest(unittest.TestCase):
     def test_active_run_survives_cancelled_followup(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(pulse, "DATA", Path(tmp)), patch.object(pulse, "KEY", "test"):
+            (Path(tmp) / "server-runtime.json").write_text('{"origin":"http://127.0.0.1:3773"}')
+            (Path(tmp) / "environment-id").write_text("env")
             db = sqlite3.connect(Path(tmp) / "statev2.sqlite")
             db.executescript("""
                 CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT,title,project_id,archived_at,deleted_at);
@@ -23,7 +25,7 @@ class SnapshotTest(unittest.TestCase):
             """)
             row, = pulse.snapshot()
             self.assertEqual(row["mode"], "running")
-            self.assertIn("&lt;script&gt;", pulse.snapshot(row["id"]))
+            self.assertEqual(row["url"], "http://127.0.0.1:3773/env/1")
             db.executescript("""
                 INSERT INTO orchestration_v2_projection_nodes VALUES(1,1);
                 INSERT INTO orchestration_v2_projection_runtime_requests VALUES(1,1,'pending','user_input');

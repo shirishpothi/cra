@@ -9,9 +9,9 @@ const modes = {
 return {
     describe() {
         return {
-            folderTitle: "T3 Pulse", menuTitle: "T3 Pulse", icon: "icon.svg",
+            folderTitle: "T3", menuTitle: "T3 Pulse", icon: "icon.svg",
             groups: {title: "Projects", description: "Choose which T3 projects to follow."},
-            defaultRefreshInterval: 15, refreshIntervals: [15, 30, 60, 120],
+            defaultRefreshInterval: 30, refreshIntervals: [15, 30, 60, 120],
             filters: Object.keys(modes).map(id => ({
                 id, title: modes[id][0], enabledByDefault: id !== "completed"
             })),
@@ -30,11 +30,9 @@ return {
         if (!Array.isArray(rows)) throw new Error("unexpectedPage");
         const items = rows.filter(r => input.filters.includes(r.mode)).map(r => {
             const [, mark, color] = modes[r.mode];
-            const minutes = Math.floor(r.seconds / 60);
-            const age = minutes < 1 ? "<1m" : minutes < 60 ? minutes + "m" :
-                Math.floor(minutes / 60) + "h " + minutes % 60 + "m";
-            return {id: r.id, url: base + "/thread/" + r.id, group: r.project,
-                title: mark + " " + r.title, subtitle: [r.project, r.status, age].join(" · "),
+            const title = r.title.replace(/\s+/g, " ").trim() || r.project;
+            return {id: r.id, url: r.url, group: r.project,
+                title: mark + " " + title, subtitle: r.project + " · " + r.status,
                 createdAt: r.start, updatedAt: r.end || r.start,
                 details: {labels: [{name: r.status, color}]}};
         });
