@@ -1,0 +1,13 @@
+{
+  "id": "local.t3-pulse",
+  "name": "T3 Pulse",
+  "version": "1.0.0",
+  "apiVersion": 1,
+  "entry": "main.js",
+  "sessionOrigins": ["http://127.0.0.1:47381"],
+  "command": {
+    "title": "New T3 Pulse Folder",
+    "description": "Track local T3 Code runs and threads waiting for input.",
+    "triggers": ["t3", "threads", "pulse"]
+  }
+}
