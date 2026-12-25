@@ -61,7 +61,15 @@ run() {
     sleep 150; snap mem20settled; "$B/procs.sh" "$FP" $PID > "$OUT/procs20.txt"
     for i in $(seq 1 19); do send "cra://action/closeTab"; sleep 0.4; done; sleep 30; snap memback1
   elif [ "$MODE" = heap ]; then
-    for i in $(seq 1 10); do send "cra://open?url=$PAGE?n=heap-$i"; sleep 1; done
+    for i in $(seq 1 10); do
+      send "cra://open?url=$PAGE?n=heap-$i"
+      sleep 1
+      # A tab hidden before first paint can defer all its work until the switch back.
+      for _ in $(seq 30); do
+        grep -F '"kind": "fcp"' "$OUT/marks.jsonl" | grep -Fq "\"heap-$i\"" && break
+        sleep 0.1
+      done
+    done
     sleep 3; snap loaded
     sleep 10; snap early
     sleep 50; snap settled
