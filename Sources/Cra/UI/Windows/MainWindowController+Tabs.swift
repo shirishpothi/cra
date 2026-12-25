@@ -472,6 +472,7 @@ extension MainWindowController {
         guard !tabs.isEmpty else { return }
         let index = selectedTabID.flatMap(tabs.firstIndex(of:)) ?? (delta > 0 ? -1 : 0)
         store.selectTab(tabs[(index + delta + tabs.count) % tabs.count], window: windowID)
+        flushStoreRefresh()
     }
 
     /// View ▸ Zoom In / Zoom Out (⌘+ ⌘−): Chrome's next step, and Arc's toast names it ("125%", #856).

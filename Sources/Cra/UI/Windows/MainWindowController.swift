@@ -175,6 +175,7 @@ final class MainWindowController: NSWindowController, NSWindowDelegate, BrowserM
     var commandObserving = false
     /// Closed for good (another window stayed open): it no longer follows the store.
     var isTornDown = false
+    var storeRefreshPending = false
 
     var currentBrowser: CraBrowser? { browsers.visibleRuntime?.browser }
 
