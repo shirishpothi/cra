@@ -11,15 +11,6 @@ import UniformTypeIdentifiers
 extension MainWindowController {
     // MARK: Observation
 
-    // Observation fires before the mutation. Consume it only after selection has finished.
-    func flushStoreRefresh() {
-        guard storeRefreshPending else { return }
-        storeRefreshPending = false
-        refresh()
-        observeStore()
-        closeCommandBarOverAnotherTab()
-    }
-
     func observeStore() {
         guard !isTornDown else { return }
         withObservationTracking {
@@ -38,9 +29,10 @@ extension MainWindowController {
             _ = BrowserHeadersService.shared.dismissedOwners
             _ = BrowserHeadersService.shared.attachmentRevision
         } onChange: { [weak self] in
-            MainActor.assumeIsolated {
-                self?.storeRefreshPending = true
-                Task { @MainActor [weak self] in self?.flushStoreRefresh() }
+            Task { @MainActor in
+                self?.refresh()
+                self?.observeStore()
+                self?.closeCommandBarOverAnotherTab()
             }
         }
     }
@@ -898,17 +890,11 @@ extension MainWindowController {
     /// on every assignment, equal or not, and every sidebar row reads some of these, so each
     /// one is assigned only when it changed.
     func syncSidebarUI() {
-        var loaded = Set<UUID>(), awake = Set<UUID>(), capturing = Set<UUID>()
-        var audible = Set<UUID>(), soundPlaying = Set<UUID>()
-        for window in app.mainWindows {
-            for (id, runtime) in window.browsers.runtimes {
-                loaded.insert(id)
-                if !runtime.discarded { awake.insert(id) }
-                if runtime.browser.isCapturingMedia { capturing.insert(id) }
-                if runtime.isAudible { audible.insert(id) }
-                if runtime.soundPlaying { soundPlaying.insert(id) }
-            }
-        }
+        let loaded = Set(app.mainWindows.flatMap { $0.browsers.runtimes.keys })
+        let awake = Set(app.mainWindows.flatMap { $0.browsers.runtimes.filter { !$0.value.discarded }.keys })
+        let capturing = Set(app.mainWindows.flatMap { $0.browsers.runtimes.filter { $0.value.browser.isCapturingMedia }.keys })
+        let audible = Set(app.mainWindows.flatMap { $0.browsers.runtimes.filter { $0.value.isAudible }.keys })
+        let soundPlaying = Set(app.mainWindows.flatMap { $0.browsers.runtimes.filter { $0.value.soundPlaying }.keys })
         // Every window lists the same live pages: a page that sleeps, closes or loads here changes the rows of a closed
         // folder in the others too, which ⌘1…⌘9 and Next Tab already follow (store.hasPage, #1031), and a call or a sound
         // that starts or stops here changes the recording dot, the speaker and the notes on its row there. This window
