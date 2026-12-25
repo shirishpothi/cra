@@ -1,9 +1,9 @@
 import Foundation
 
 /// Which hidden pages tab sleeping asks to close. By default it is Arc's (GitHub #136): a page out
-/// of sight for 4 hours closes unless it is one of the 10 tabs used last. Settings ▸ Tabs can
-/// change the time, turn the clock off, or close pages while macOS reports memory pressure
-/// (GitHub #153). The probes in BrowserManager still decide whether a candidate may close.
+/// of sight for 4 hours closes unless it is one of the 10 tabs used last in all windows. Settings ▸ Tabs can
+/// change the time or turn the clock off. While macOS is critically short of memory the pages hidden longest
+/// close too, or from its first warning on, or never, as set there (GitHub #153). The probes in BrowserManager still decide whether a candidate may close.
 public struct TabSleepPolicy: Equatable, Sendable {
     public enum Reason: String, Sendable { case timer, memoryPressure, splitCopy, runaway }
 
@@ -62,14 +62,23 @@ public struct TabSleepPolicy: Equatable, Sendable {
 
     /// Whether the minute's pass sweeps for memory pressure. macOS reports a level for a while
     /// after pages close, so at warning a sweep skips a pass for the last one to tell (every
-    /// 2 minutes); at critical it sweeps every pass (#237). Half a pass of slack absorbs the
+    /// 2 minutes); at critical it sweeps every pass (#237), and an escalation from warning to
+    /// critical is never suppressed by the warning cooldown. Half a pass of slack absorbs the
     /// timer's jitter.
-    public static func sweepsForPressure(_ pressure: PerfSystemSample.Pressure, enabled: Bool, lastSweep: Date?, now: Date) -> Bool {
+    public static func sweepsForPressure(_ pressure: PerfSystemSample.Pressure, enabled: Bool, lastSweep: Date?,
+                                         lastLevel: PerfSystemSample.Pressure? = nil, now: Date) -> Bool {
         guard enabled, pressure.isShort else { return false }
         guard let lastSweep else { return true }
+        if pressure == .critical, lastLevel == .warning { return true }
         let passes: TimeInterval = pressure == .critical ? 1 : 2
         return now.timeIntervalSince(lastSweep) >= (passes - 0.5) * passInterval
     }
+
+    /// Whether memory pressure drops caches that come back on their own: the tab switcher's thumbnails of the tabs not
+    /// on screen (#2030) and the decoded favicons beyond the last 64 used (#2028). Only at critical: macOS reports
+    /// warning often on an 8 GB Mac, and the switcher then showed every hidden tab's card empty, and each sidebar
+    /// rebuild read its icons from disk again on the main thread.
+    public static func dropsCachesUnderPressure(_ pressure: PerfSystemSample.Pressure) -> Bool { pressure == .critical }
 
     /// What one pass closed, as one line per way of closing in cra.log (#237: a sweep of twelve
     /// pages wrote twelve identical lines). Hosts only, as everywhere in the log.
@@ -81,7 +90,8 @@ public struct TabSleepPolicy: Equatable, Sendable {
 
         public static func == (a: PassLog, b: PassLog) -> Bool { a.reason == b.reason && a.lines == b.lines }
 
-        /// A page the pass closed: discarded in place, or unloaded by a CEF that can't discard.
+        /// A page the pass closed: discarded in place, or unloaded when it wasn't (a split's copy, or Cra.discard
+        /// answered an error).
         public mutating func closed(host: String, hiddenFor: TimeInterval, discarded: Bool, processEnded: Bool) {
             pages.append((host, Int(max(hiddenFor, 0) / 60), discarded, processEnded))
         }
@@ -144,9 +154,9 @@ public struct TabSleepPolicy: Equatable, Sendable {
         if !held.isEmpty {
             let total = held.values.reduce(0, +)
             let reasons = held.sorted { $0.key.rawValue < $1.key.rawValue }.map { "\($0.key.rawValue) \($0.value)" }
-            why.append("\(plural(total, "page")) passed over (\(reasons.joined(separator: ", ")))")
+            why.append(L10n.tr("\(plural(total, "page")) passed over (\(reasons.joined(separator: ", ")))"))
         }
-        if waiting > 0 { why.append("\(plural(waiting, "page")) refused lately, asked again later") }
+        if waiting > 0 { why.append(L10n.tr("\(plural(waiting, "page")) refused lately, asked again later")) }
         if !why.isEmpty { return why.joined(separator: "; ") }
         let hidden = pages.compactMap { p in visible.contains(p.id) ? nil : p.hiddenAt }
         guard let earliest = hidden.min() else { return "no page is out of sight" }
@@ -255,10 +265,12 @@ public struct TabSleepPolicy: Equatable, Sendable {
 
     /// The pages to ask, hidden longest first. The caller skips the ones its probes refuse
     /// before it counts toward `limit`. Pages the user keeps active (#458) are never asked by the
-    /// clock, and under memory pressure only after every other page.
-    public func candidates(_ pages: [Page], visible: [UUID], protectedRecent: Int = protectedRecentTabs, now: Date) -> [UUID] {
+    /// clock, and under memory pressure only after every other page. `recent` is the tabs used last in
+    /// all windows; without it the `protectedRecent` used last among `pages` count.
+    public func candidates(_ pages: [Page], visible: [UUID], protectedRecent: Int = protectedRecentTabs,
+                           recent: Set<UUID>? = nil, now: Date) -> [UUID] {
         let cutoff = now.addingTimeInterval(-hiddenFor)
-        let kept = keepsRecentTabs ? Self.recentlyShown(pages, visible: visible, count: protectedRecent) : []
+        let kept = keepsRecentTabs ? recent ?? Self.recentlyShown(pages, visible: visible, count: protectedRecent) : []
         let lastResort = reason == .memoryPressure
         return pages
             .filter { p in
@@ -297,12 +309,12 @@ public enum TabSleepThreshold: String, Codable, CaseIterable, Identifiable {
     }
     public var label: String {
         switch self {
-        case .fifteenMinutes: return "15 minutes"
-        case .thirtyMinutes: return "30 minutes"
-        case .oneHour: return "1 hour"
-        case .twoHours: return "2 hours"
-        case .fourHours: return "4 hours"
-        case .eightHours: return "8 hours"
+        case .fifteenMinutes: return L10n.tr("15 minutes")
+        case .thirtyMinutes: return L10n.tr("30 minutes")
+        case .oneHour: return L10n.tr("1 hour")
+        case .twoHours: return L10n.tr("2 hours")
+        case .fourHours: return L10n.tr("4 hours")
+        case .eightHours: return L10n.tr("8 hours")
         }
     }
 }

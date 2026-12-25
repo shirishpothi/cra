@@ -1,10 +1,10 @@
-import CraCEF
+import CraEngine
 import Foundation
 import SQLite3
 
 /// Chromium's search engines, which chrome://settings/searchEngines edits (ChromiumSearchEngine):
 /// the default from the profile's pref, read live, and the keywords from its Web Data, read again
-/// when the file changes. Profiles are named as CraCEFRuntime takes them: nil is Default.
+/// when the file changes. Profiles are named as CraEngineRuntime takes them: nil is Default.
 @MainActor
 final class SearchEngines {
     static let shared = SearchEngines()
@@ -16,6 +16,8 @@ final class SearchEngines {
     static let settingsPage = "chrome://settings/searchEngines"
 
     private var keywordCache: [String: (modified: Date, engines: [ChromiumSearchEngine])] = [:]
+    private var keywordRefreshInFlight: Set<String> = []
+    private var keywordRefreshCallbacks: [String: [@MainActor () -> Void]] = [:]
     /// Profiles whose older Cra engine setting went to Chromium this run (once, whatever came of it).
     private var migrated: Set<String> = []
 
@@ -38,12 +40,12 @@ final class SearchEngines {
         if let waiting = pending[profilePath ?? ""] { return waiting }
         if let chosen = engine(pref: Self.chosenPref, profilePath: profilePath) { return chosen }
         // A profile that hasn't loaded: the default it had when it last ran, from its Preferences file.
-        if let profilePath, CraCEFRuntime.loadState(ofProfile: profilePath) != 2,
+        if let profilePath, CraEngineRuntime.loadState(ofProfile: profilePath) != 2,
            let data = try? Data(contentsOf: Self.preferencesFile(profilePath)),
            let last = ProfileSearchEngine.engine(inPreferencesFile: data) { return last }
         let key = profilePath ?? ""
         // The pref reads as nil until the profile has loaded, as {} once it has and holds no engine.
-        if legacy != .google, !migrated.contains(key), CraCEFRuntime.preference(Self.chosenPref, forProfile: profilePath) != nil {
+        if legacy != .google, !migrated.contains(key), CraEngineRuntime.preference(Self.chosenPref, forProfile: profilePath) != nil {
             migrated.insert(key)
             // Chromium keeps a pick as the engine's GUID and empties the pref above once it has taken it: a profile
             // with a pick of its own keeps it, or Default's engine would take over every other profile at each launch (#1057).
@@ -65,6 +67,43 @@ final class SearchEngines {
            let legacy = SearchEngine.allCases.first(where: { ChromiumSearchEngine($0).keyword == engine.keyword }) {
             store.settings.searchEngine = legacy
         }
+    }
+
+    /// Settings' pick of `engine` for the profile whose engine is now `current` (a keyword). An extension that sets the
+    /// profile's engine (the Kagi Search extension from Arc's import) keeps Chromium from taking it: then nothing is set
+    /// and that extension comes back, for Settings to ask whether to turn it off (`turnOff(_:andPick:)`), as Chrome's
+    /// settings page offers "Turn off" (#1987). Nil once the pick is set.
+    func pick(_ engine: ChromiumSearchEngine, current: String, profileID: UUID?, store: SidebarStore) -> ExtensionStore.Entry? {
+        if let blocker = controllingExtension(profileID: profileID, store: store),
+           ExtensionSearchControl.mustTurnOff(controller: blocker.extensionID, current: current, picked: engine.keyword) {
+            CraLog.note("search engine: \(blocker.extensionID) sets it, so \(engine.keyword) waits to turn it off")
+            return blocker
+        }
+        setDefault(engine, profileID: profileID, store: store)
+        return nil
+    }
+
+    /// The turned-on extension whose search engine a loaded profile uses, if any (#1987).
+    func controllingExtension(profileID: UUID?, store: SidebarStore) -> ExtensionStore.Entry? {
+        let folder = store.profilePath(profile: profileID).map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Default"
+        guard let settings = ExtensionStore.liveExtensionSettings(inProfile: folder) else { return nil }
+        let extensions = ExtensionStore.shared.entries(inProfile: folder)
+        guard let id = ExtensionSearchControl.controller(settings: settings, enabled: Set(extensions.map(\.extensionID))) else { return nil }
+        return extensions.first { $0.extensionID == id }
+    }
+
+    /// Turns `blocker` off in the profile, in every profile it is shared with when it is shared (one switch turns
+    /// them all), then makes `engine` the profile's default (#1987).
+    func turnOff(_ blocker: ExtensionStore.Entry, andPick engine: ChromiumSearchEngine, profileID: UUID?, store: SidebarStore) {
+        let path = store.profilePath(profile: profileID)
+        let extensions = ExtensionStore.shared
+        if ExtensionStore.canShareData, extensions.shares.isShared(blocker.extensionID) {
+            extensions.setSharedOn(blocker, false)
+        } else if !CraEngineRuntime.setExtensionEnabled(blocker.extensionID, enabled: false, profilePath: path) {
+            return CraLog.note("search engine: \(blocker.extensionID) couldn't be turned off")
+        }
+        CraLog.note("search engine: turned \(blocker.extensionID) off for \(engine.keyword)")
+        setDefault(engine, profileID: profileID, store: store)
     }
 
     /// Kagi's private session link on the profile's Kagi engine, or off it when `token` is nil (#1284). Chromium takes
@@ -113,7 +152,7 @@ final class SearchEngines {
 
     private func setProfileDefault(_ engine: ChromiumSearchEngine, profilePath: String?) {
         let key = profilePath ?? ""
-        if CraCEFRuntime.loadState(ofProfile: profilePath) == 2 {
+        if CraEngineRuntime.loadState(ofProfile: profilePath) == 2 {
             pending[key] = nil
             if !setDefault(engine, profilePath: profilePath) { CraLog.note("search engine: the profile refused \(engine.keyword)") }
             return
@@ -129,7 +168,7 @@ final class SearchEngines {
     private func applyWhenLoaded(_ profilePath: String?) {
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
             guard let self, let engine = self.pending[profilePath ?? ""] else { return }
-            guard CraCEFRuntime.loadState(ofProfile: profilePath) == 2 else { return self.applyWhenLoaded(profilePath) }
+            guard CraEngineRuntime.loadState(ofProfile: profilePath) == 2 else { return self.applyWhenLoaded(profilePath) }
             self.pending[profilePath ?? ""] = nil
             let ok = self.setDefault(engine, profilePath: profilePath)
             CraLog.note("search engine: \(engine.keyword) \(ok ? "set" : "refused") once its profile loaded")
@@ -140,7 +179,7 @@ final class SearchEngines {
     static let pickedGUIDPref = "default_search_provider.guid"
 
     private func hasOwnPick(profilePath: String?) -> Bool {
-        guard let json = CraCEFRuntime.preference(Self.pickedGUIDPref, forProfile: profilePath),
+        guard let json = CraEngineRuntime.preference(Self.pickedGUIDPref, forProfile: profilePath),
               let guid = try? JSONSerialization.jsonObject(with: Data(json.utf8), options: .fragmentsAllowed) as? String else { return false }
         return !guid.isEmpty
     }
@@ -154,11 +193,11 @@ final class SearchEngines {
     func setDefault(_ engine: ChromiumSearchEngine, profilePath: String?) -> Bool {
         guard let data = try? JSONSerialization.data(withJSONObject: engine.templateURLData),
               let json = String(data: data, encoding: .utf8) else { return false }
-        return CraCEFRuntime.setPreference(Self.chosenPref, json: json, forProfile: profilePath)
+        return CraEngineRuntime.setPreference(Self.chosenPref, json: json, forProfile: profilePath)
     }
 
     private func engine(pref: String, profilePath: String?) -> ChromiumSearchEngine? {
-        guard let json = CraCEFRuntime.preference(pref, forProfile: profilePath),
+        guard let json = CraEngineRuntime.preference(pref, forProfile: profilePath),
               let d = (try? JSONSerialization.jsonObject(with: Data(json.utf8))) as? [String: Any] else { return nil }
         return ChromiumSearchEngine(templateURLData: d)
     }
@@ -170,13 +209,13 @@ final class SearchEngines {
     /// the settings page says. A loaded profile that never picked takes Arc's Tab alone, once (SiteSearch.takesArcSpaceDefault).
     func spaceTriggers(profilePath: String?) -> Bool {
         let key = profilePath ?? ""
-        let live = CraCEFRuntime.preference(SiteSearch.spaceTriggersPref, forProfile: profilePath)
+        let live = CraEngineRuntime.preference(SiteSearch.spaceTriggersPref, forProfile: profilePath)
         if live != nil, !spaceDefaultChecked.contains(key) {
             spaceDefaultChecked.insert(key)
             let dir = profilePath.map { URL(fileURLWithPath: $0, isDirectory: true) } ?? AppPaths.chromiumCache.appendingPathComponent("Default", isDirectory: true)
             let file = try? Data(contentsOf: dir.appendingPathComponent("Preferences"))
             if SiteSearch.takesArcSpaceDefault(livePrefJSON: live, preferencesFile: file),
-               CraCEFRuntime.setPreference(SiteSearch.spaceTriggersPref, json: "false", forProfile: profilePath) {
+               CraEngineRuntime.setPreference(SiteSearch.spaceTriggersPref, json: "false", forProfile: profilePath) {
                 CraLog.note("search engines: keyword shortcuts take Tab alone, as Arc's, in a profile that never picked")
                 return false
             }
@@ -193,6 +232,244 @@ final class SearchEngines {
         guard let engines = Self.readKeywords(file) else { return cached?.engines ?? [] }
         keywordCache[file.path] = (modified, engines)
         return engines
+    }
+
+    /// The profile's keywords and then the engines added in Settings ▸ Profiles, which every profile has (CustomSearchEngine).
+    func keywords(profilePath: String?, custom: [CustomSearchEngine]) -> [ChromiumSearchEngine] {
+        CustomSearchEngine.joined(keywords(profilePath: profilePath), custom)
+    }
+
+    // MARK: Arc's sites in the profile's keywords (SiteSearchSeed, #2563)
+
+    /// Whether the engine has the seeding call (SiteSearchSeeding sets it at launch): with an older one nothing is seeded,
+    /// and Arc's list stands in.
+    var engineSeedsSiteSearches = false
+    /// Profiles seeded, by profile folder ("" is Default): their marker is in their folder, or their seed landed this
+    /// session though the marker couldn't be saved yet.
+    private var seeded: [String: Bool] = [:]
+    /// Seeded profiles whose marker still has to be saved: only the file is tried again, never the steps.
+    private var unsavedMarkers: Set<String> = []
+    /// Profiles whose seed the engine is carrying out.
+    private var seeding: Set<String> = []
+    /// Seeds carried out whose write Chromium hasn't landed in Web Data yet (it batches it for five seconds): the steps,
+    /// and the watch on the file that looks for them.
+    private var unconfirmed: [String: (steps: [SiteSearchSeed.Step], watch: DispatchSourceFileSystemObject?)] = [:]
+
+    /// Whether the profile's own rows decide which sites Tab offers from the typed text's start (it's seeded), or Arc's
+    /// list still stands in.
+    func rowsDecideSiteSearch(profilePath: String?) -> Bool {
+        confirmSeed(profilePath: profilePath)
+        return isSeeded(profilePath: profilePath)
+    }
+
+    /// Puts Arc's sites into a loaded profile's keywords, once. The marker is written when Web Data shows the seed's
+    /// write landed, so a site removed on the search engines page after that never comes back, and a crash before it
+    /// seeds again. A profile that hasn't loaded waits until it has. One whose Web Data is there but can't be read, as
+    /// while Chromium is still creating it, is tried again each second.
+    func seedSiteSearches(profilePath: String?) {
+        let key = profilePath ?? ""
+        guard engineSeedsSiteSearches else { return }
+        if isSeeded(profilePath: profilePath) {
+            if unsavedMarkers.contains(key) { saveMarker(profilePath: profilePath) }
+            return
+        }
+        guard !seeding.contains(key), unconfirmed[key] == nil, CraEngineRuntime.loadState(ofProfile: profilePath) == 2 else { return }
+        guard let rows = seedRows(profilePath: profilePath) else { return seedLater(profilePath: profilePath) }
+        seedTries[key] = nil
+        let steps = SiteSearchSeed.steps(for: rows)
+        guard !steps.isEmpty else { return markSeeded(profilePath: profilePath) }
+        seeding.insert(key)
+        CraEngineRuntime.seedSiteSearches(steps.map(\.fields), profilePath: profilePath) { [weak self] applied in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.seeding.remove(key)
+                guard applied else { return CraLog.note("search engines: site searches not seeded yet") }
+                let watch = self.watchKeywords(profilePath: profilePath) { [weak self] in self?.confirmSeed(profilePath: profilePath) }
+                self.unconfirmed[key] = (steps, watch)
+                CraLog.note("search engines: Arc's site searches put in \(SearchEngines.profileName(profilePath)), \(steps.count) step(s)")
+                self.confirmSeed(profilePath: profilePath)
+                // A Web Data the watch couldn't open (a profile's first, not yet created) is looked at again each second.
+                if watch == nil { self.confirmLater(profilePath: profilePath, tries: 60) }
+            }
+        }
+    }
+
+    /// Tries left for a loaded profile whose keywords couldn't be read, by profile folder.
+    private var seedTries: [String: Int] = [:]
+    /// Profiles with a try on its way.
+    private var seedWaits: Set<String> = []
+    /// CRA_TEST_KEYWORDS_UNREADABLE=<n>: seeding finds the keywords unreadable its first n times (scenario
+    /// site-search-seed-waits-for-keywords).
+    private var unreadableForTest = Int(ProcessInfo.processInfo.environment["CRA_TEST_KEYWORDS_UNREADABLE"] ?? "") ?? 0
+
+    private func seedRows(profilePath: String?) -> [ChromiumSearchEngine]? {
+        if unreadableForTest > 0 { unreadableForTest -= 1; return nil }
+        return freshKeywords(profilePath: profilePath)
+    }
+
+    private func seedLater(profilePath: String?) {
+        let key = profilePath ?? ""
+        let left = seedTries[key] ?? 60
+        guard left > 0, seedWaits.insert(key).inserted else { return }
+        if left == 60 { CraLog.note("search engines: the keywords in \(SearchEngines.profileName(profilePath)) can't be read yet") }
+        seedTries[key] = left - 1
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            self?.seedWaits.remove(key)
+            self?.seedSiteSearches(profilePath: profilePath)
+        }
+    }
+
+    /// The marker, once Web Data shows the seed's write landed.
+    private func confirmSeed(profilePath: String?) {
+        let key = profilePath ?? ""
+        guard let seed = unconfirmed[key], let rows = freshKeywords(profilePath: profilePath),
+              SiteSearchSeed.landed(seed.steps, in: rows) else { return }
+        seed.watch?.cancel()
+        unconfirmed[key] = nil
+        markSeeded(profilePath: profilePath)
+    }
+
+    private func confirmLater(profilePath: String?, tries: Int) {
+        guard tries > 0 else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+            guard let self, self.unconfirmed[profilePath ?? ""] != nil else { return }
+            self.confirmSeed(profilePath: profilePath)
+            self.confirmLater(profilePath: profilePath, tries: tries - 1)
+        }
+    }
+
+    private func isSeeded(profilePath: String?) -> Bool {
+        let key = profilePath ?? ""
+        if let known = seeded[key] { return known }
+        let found = FileManager.default.fileExists(atPath: seedFile(profilePath: profilePath).path)
+        seeded[key] = found
+        return found
+    }
+
+    /// The profile counts as seeded from now on, this session whether or not its marker can be saved yet.
+    private func markSeeded(profilePath: String?) {
+        let key = profilePath ?? ""
+        seeded[key] = true
+        unsavedMarkers.insert(key)
+        CraLog.note("search engines: Arc's site searches seeded in \(SearchEngines.profileName(profilePath))")
+        saveMarker(profilePath: profilePath)
+    }
+
+    private func saveMarker(profilePath: String?) {
+        do {
+            try SiteSearchSeed.fileContents.write(to: seedFile(profilePath: profilePath), options: .atomic)
+            unsavedMarkers.remove(profilePath ?? "")
+        } catch {
+            // Tried again as a profile loads or the bar opens.
+            CraLog.note("search engines: the site search marker couldn't be saved")
+        }
+    }
+
+    /// The profile's rows read now: none when it has no Web Data yet (seeding then loads its keywords, which creates
+    /// the file), nil when the file is there but can't be read, which seeding never goes by.
+    private func freshKeywords(profilePath: String?) -> [ChromiumSearchEngine]? {
+        let file = keywordsFile(profilePath: profilePath)
+        guard let modified = Self.modificationDate(file) else { return [] }
+        if let cached = keywordCache[file.path], cached.modified == modified { return cached.engines }
+        guard let engines = Self.readKeywords(file) else { return nil }
+        keywordCache[file.path] = (modified, engines)
+        return engines
+    }
+
+    private func seedFile(profilePath: String?) -> URL {
+        profileFolder(profilePath).appendingPathComponent(SiteSearchSeed.fileName)
+    }
+
+    /// No "<profile>: …" in a log line: "Default:" holds "fault:", which every scenario's reject-log fault: refuses.
+    private static func profileName(_ profilePath: String?) -> String {
+        profilePath.map { URL(fileURLWithPath: $0).lastPathComponent } ?? "Default"
+    }
+
+    // MARK: Settings ▸ Profiles' engines (CustomSearchEngine)
+
+    /// The field on profile `profileID`'s card: the engine `text` makes joins the app's list, or the reason it doesn't.
+    /// That profile's own keywords count as taken.
+    func addCustom(_ text: String, profileID: UUID?, store: SidebarStore) -> Result<CustomSearchEngine, CustomSearchEngine.Problem> {
+        let added = store.settings.addSearchEngine(text, others: keywords(profilePath: store.profilePath(profile: profileID)))
+        switch added {
+        case .success(let engine): CraLog.note("search engines: added \(engine.name) as \(engine.keyword), \(engine.chromium.url)")
+        case .failure(let problem): CraLog.note("search engines: not added, \(problem)")
+        }
+        return added
+    }
+
+    /// The pencil: engine `id`'s new name and keyword, or the reason they aren't taken. A profile whose default it is
+    /// takes them too, as the default is Chromium's copy of the engine (same GUID), or its old keyword would stay there.
+    func editCustom(_ id: UUID, name: String, keyword: String, profileID: UUID?, store: SidebarStore) -> CustomSearchEngine.Problem? {
+        let others = keywords(profilePath: store.profilePath(profile: profileID))
+        if let problem = store.settings.editSearchEngine(id, name: name, keyword: keyword, others: others) {
+            CraLog.note("search engines: not changed, \(problem)")
+            return problem
+        }
+        guard let engine = store.settings.customSearchEngines.first(where: { $0.id == id }) else { return nil }
+        var defaults = 0
+        let profiles: [UUID?] = [nil] + store.profiles.map(\.id)
+        for profile in profiles {
+            let path = store.profilePath(profile: profile)
+            guard profile == nil || path != nil,
+                  engine.isSame(as: defaultEngine(profilePath: path, legacy: store.settings.searchEngine)) else { continue }
+            setProfileDefault(engine.chromium, profilePath: path)
+            defaults += 1
+        }
+        // No "default: <n>" here: "default:" holds "fault:", which every scenario's reject-log fault: refuses.
+        CraLog.note("search engines: changed to \(engine.name) as \(engine.keyword); the default in \(defaults) profile(s)")
+        return nil
+    }
+
+    /// The remove button. A profile whose default it is keeps it, as Chromium's copy, until another engine is picked.
+    func removeCustom(_ id: UUID, store: SidebarStore) {
+        guard let engine = store.settings.customSearchEngines.first(where: { $0.id == id }) else { return }
+        store.settings.removeSearchEngine(id)
+        CraLog.note("search engines: removed \(engine.name) (\(engine.keyword))")
+    }
+
+    /// Returns cached keywords without blocking the main thread on SQLite, refreshing off-thread when Web Data changed.
+    func cachedKeywords(profilePath: String?, onRefresh: (@MainActor () -> Void)? = nil) -> [ChromiumSearchEngine] {
+        let file = keywordsFile(profilePath: profilePath)
+        refreshKeywordsAsync(file: file, onRefresh: onRefresh)
+        return keywordCache[file.path]?.engines ?? []
+    }
+
+    /// Preloads or refreshes the profile's Web Data keywords off the main thread.
+    func warmKeywords(profilePath: String?, onRefresh: (@MainActor () -> Void)? = nil) {
+        refreshKeywordsAsync(file: keywordsFile(profilePath: profilePath), onRefresh: onRefresh)
+    }
+
+    private func refreshKeywordsAsync(file: URL, onRefresh: (@MainActor () -> Void)?) {
+        let path = file.path
+        if let onRefresh { keywordRefreshCallbacks[path, default: []].append(onRefresh) }
+        guard !keywordRefreshInFlight.contains(path) else { return }
+        keywordRefreshInFlight.insert(path)
+        let cachedModified = keywordCache[path]?.modified
+        DispatchQueue.global(qos: .userInitiated).async {
+            let modified = Self.modificationDate(file)
+            let updated: (Date, [ChromiumSearchEngine])?
+            if let modified, modified != cachedModified, let engines = Self.readKeywords(file) {
+                updated = (modified, engines)
+            } else {
+                updated = nil
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                self.keywordRefreshInFlight.remove(path)
+                let callbacks = self.keywordRefreshCallbacks.removeValue(forKey: path) ?? []
+                if let (modified, engines) = updated {
+                    let previous = self.keywordCache[path]
+                    let cachedDate = previous?.modified ?? .distantPast
+                    if cachedDate.isAtOrBefore(modified) {
+                        self.keywordCache[path] = (modified, engines)
+                        if previous?.engines != engines {
+                            for callback in callbacks { callback() }
+                        }
+                    }
+                }
+            }
+        }
     }
 
     /// Chromium batches keyword writes for up to five seconds. A bar opened in that gap can

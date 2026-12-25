@@ -48,7 +48,7 @@ struct MCPViewportTests {
             #expect(props["colorScheme"]?["enum"] as? [String] == ["light", "dark", "no-preference"])
             #expect((props["colorScheme"]?["description"] as? String)?.isEmpty == false)
         }
-        #expect(MCPProtocol.tools.count == 39)
+        #expect(MCPProtocol.tools.count == 42)
     }
 
     /// page_viewport changes a size or colour scheme or resets both, never both at once, and needs one of them.
@@ -169,6 +169,14 @@ struct MCPCleanProfileTests {
         }
     }
 
+    /// The empty profile under them counts as a clean one: agents may use it whichever profiles are open to them, it
+    /// goes at the next launch, and no connection's own name is ever its.
+    @Test func theEmptyProfileUnderThemIsACleanOne() {
+        #expect(MCPCleanProfile.isFolder(MCPCleanProfile.baseFolder))
+        #expect(MCPCleanProfile.leftovers(in: ["Default", MCPCleanProfile.baseFolder]) == [MCPCleanProfile.baseFolder])
+        #expect(MCPCleanProfile.folderName(connection: UUID()) != MCPCleanProfile.baseFolder)
+    }
+
     /// At launch every clean profile's folder goes, and nothing else in the Chromium folder.
     @Test func launchRemovesOnlyCleanProfiles() {
         let a = MCPCleanProfile.folderName(connection: UUID())
@@ -262,6 +270,34 @@ struct MCPAutoQuitTests {
         #expect(MCPAgentLaunch.agentsOffMessage.contains("Settings ▸ AI ▸ Agents"))
     }
 
+    /// A Cra that closed just now may be restarting into an update: the bridge waits for it before it opens a second one on
+    /// the same data folder, and no longer than returnWait. Agents turned off meanwhile is said at once.
+    @Test(.bug("https://github.com/crabrowser/cra/issues/2567")) func aBridgeWaitsForTheCraThatJustClosed() {
+        typealias Launch = MCPAgentLaunch
+        for code in [ENOENT, ECONNREFUSED] {
+            for copies in [Launch.Copies.none, .otherFoldersOnly] {
+                #expect(Launch.afterConnectFailed(code: code, agentsOn: true, copies: copies, closedAgo: 5) == .waitForReturn(Launch.returnWait - 5))
+                #expect(Launch.afterConnectFailed(code: code, agentsOn: true, copies: copies, closedAgo: Launch.returnWait)
+                    == .openCra(newCopy: copies == .otherFoldersOnly))
+                #expect(Launch.afterConnectFailed(code: code, agentsOn: false, copies: copies, closedAgo: 5) == .agentsOff)
+            }
+            #expect(Launch.afterConnectFailed(code: code, agentsOn: true, copies: .thisFolder, closedAgo: 5) == .waitForCra)
+            #expect(Launch.afterConnectFailed(code: code, agentsOn: true, copies: .none, environment: [Launch.noOpenKey: "1"], closedAgo: 5) == .fail)
+        }
+        // A clock set back doesn't make the wait longer, and the whole wait still fits in connectWait.
+        #expect(Launch.afterConnectFailed(code: ENOENT, agentsOn: true, copies: .none, closedAgo: -300) == .waitForReturn(Launch.returnWait))
+        #expect(Launch.returnWait < Launch.connectWait)
+    }
+
+    /// Take Over must stop an agent for good: its bridge ends with a connection that a running Cra closed. A Cra that quit
+    /// (its socket gone), crashed (its process gone) or was replaced by a new one (another socket) didn't stop anyone.
+    @Test(.bug("https://github.com/crabrowser/cra/issues/2567")) func onlyACraThatGoesOnClosesOnPurpose() {
+        #expect(MCPAgentLaunch.closedOnPurpose(sameSocket: true, running: true))
+        #expect(!MCPAgentLaunch.closedOnPurpose(sameSocket: false, running: true))
+        #expect(!MCPAgentLaunch.closedOnPurpose(sameSocket: true, running: false))
+        #expect(!MCPAgentLaunch.closedOnPurpose(sameSocket: false, running: false))
+    }
+
     /// A bridge told not to open Cra (MCPAgentLaunch.noOpenKey, as build.sh's sandbox check runs it) gives up with the
     /// connection's error. That check runs a fresh build's `Cra --mcp` on a socket nobody listens on, inside sandbox-exec,
     /// where `open --env` drops the environment: the Cra it opened came up on the user's own data folder, beside their
@@ -330,7 +366,7 @@ struct MCPAutoQuitTests {
         #expect(MenuBarMode.outcome(enabled: true, source: .agentsDone) == .quit)
     }
 
-    @Test(.bug("https://github.com/VictorKildahl/cra/issues/1559"))
+    @Test(.bug("https://github.com/crabrowser/cra/issues/1559"))
     func theBridgeSendsPeopleToTheAgentsSwitchWhereItIs() {
         let message = MCPAgentLaunch.unavailableMessage("connection refused")
         #expect(message.contains("Settings ▸ AI ▸ Agents ▸ Allow local agents to control Cra"))

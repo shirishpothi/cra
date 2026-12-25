@@ -1,11 +1,11 @@
 import AppKit
-import CraCEF
+import CraEngine
 
 /// The Picture in Picture overlay as the trackpad drives it: the real overlay window and view over
 /// a stand-in for Chromium's window, handed events made the way the window server makes them (a
 /// gesture CGEvent AppKit reads as a magnify, a continuous scroll with its phase) through the
 /// window's own `sendEvent`, so AppKit routes them to the view as it routes a trackpad's
-/// (`TestGesture`, which `cra://debug?pipPinch` uses too). No CEF: CraCEF and the rest of the
+/// (`TestGesture`, which `cra://debug?pipPinch` uses too). No Chromium: CraEngine and the rest of the
 /// app are stubbed (Tests/PictureInPictureSupport).
 @main
 enum PictureInPictureOverlayTests {
@@ -22,6 +22,7 @@ enum PictureInPictureOverlayTests {
         aPinchOnItsOwnResizes()
         aPinchAfterRestingFingersResizes()
         aPinchTheAppIsHandedResizes()
+        aPinchTheHelperPassesOnResizes()
         aBackgroundPinchStaysWithTheVideoThatItStartedOn()
         pinchKeepsThePointUnderThePointer()
         for step in [1.0 / 60, 1.0 / 120] {
@@ -35,12 +36,19 @@ enum PictureInPictureOverlayTests {
         restingFingersThatDontPinchLeaveTheWindow()
         playbackKeysGoToTheVideo()
         hardwareArrowsSeek()
+        backToTabGivesTheKeysBackFirst()
         aSwipeLetGoStaysAndAFlickGoesToACorner()
         aPointerMoveEndsASwipeWhoseLiftWasLost()
+        theCursorGoesByWhereThePointerIs()
+        chromiumsWindowIsOutOfTheWindowCycle()
         anAttachThatThrowsIsTriedAgain()
         anAttachThatKeepsThrowingGivesChromiumItsWindowBack()
+        thePinchHelperEndsWithTheWindow()
         aButtonEventIsQueuedForTheWindow()
         clicksAndKeysCanFollowTheFrontWindow()
+        subtitlesFollowTheVideoThatReplacedAnother()
+        aPageThatDoesNotAnswerIsAskedAgain()
+        subtitlesSitInTheWindowClearOfTheControls()
         print("Picture in Picture overlay: \(checks) checks passed")
     }
 
@@ -232,6 +240,35 @@ enum PictureInPictureOverlayTests {
         close(target, overlay)
     }
 
+    // promise: #2400
+    /// With another app in front macOS sends the pinch to Cra's helper, which passes it on step by step.
+    @MainActor
+    private static func aPinchTheHelperPassesOnResizes() {
+        let (target, overlay) = pip()
+        let view = overlay.contentView as! PictureInPictureOverlayView
+        let start = target.frame
+        let onVideo = NSPoint(x: start.midX, y: start.midY), elsewhere = NSPoint(x: start.maxX + 30, y: start.midY)
+        // Begun beside the window and moved onto it: not the window's.
+        view.helperMagnified(.began, 0, at: elsewhere)
+        view.helperMagnified(.changed, 0.3, at: onVideo)
+        view.helperMagnified(.ended, 0, at: onVideo)
+        waitForPinch(on: overlay)
+        expect(target.frame == start, "a pinch begun beside the window leaves it: \(target.frame)")
+        // Begun before the helper was in front: its first step here is a change.
+        view.helperMagnified(.changed, 0.1, at: onVideo)
+        view.helperMagnified(.changed, 0.1, at: onVideo)
+        view.helperMagnified(.ended, 0, at: onVideo)
+        waitForPinch(on: overlay)
+        let open = target.frame
+        expect(open.width > start.width, "fingers apart open it: \(start.size) → \(open.size)")
+        view.helperMagnified(.began, 0, at: onVideo)
+        view.helperMagnified(.changed, -0.1, at: onVideo)
+        view.helperMagnified(.ended, 0, at: onVideo)
+        waitForPinch(on: overlay)
+        expect(target.frame.width < open.width, "together close it: \(open.size) → \(target.frame.size)")
+        close(target, overlay)
+    }
+
     @MainActor
     private static func aBackgroundPinchStaysWithTheVideoThatItStartedOn() {
         let (target, overlay) = pip()
@@ -360,6 +397,28 @@ enum PictureInPictureOverlayTests {
         expect(secondOverlay.firstResponder === secondOverlay.contentView, "a click on another desktop assigns the PiP gesture responder")
         chrome.desktopActivationBlocked = nil
         close(secondTarget, secondOverlay)
+        chrome.actions = nil
+        close(target, overlay)
+    }
+
+    // promise: #2585
+    /// Back to Tab while Cra still comes forward for a press on the window: its own windows may take the keyboard before
+    /// the tab's window is asked to.
+    @MainActor
+    private static func backToTabGivesTheKeysBackFirst() {
+        let chrome = PictureInPictureChrome.shared
+        var did: [String] = []
+        let (target, overlay) = pip()
+        chrome.actions = PictureInPictureActions(backToTab: { did.append("back") }, togglePlayback: {}, skip: { _ in }, close: {})
+        chrome.windowsComingForward = { did.append("held"); return { _ in } }
+        chrome.windowsTakeKeysAgain = { did.append("keys") }
+        chrome.pressed(on: overlay, craActive: false)
+        expect(did == ["held"], "the press holds Cra's windows back (#741): \(did)")
+        chrome.backToTab()
+        expect(did == ["held", "keys", "back"], "Back to Tab lets them have the keyboard first: \(did)")
+        expect(!chrome.isInFrontForWindow, "and Cra is in front for good")
+        chrome.windowsComingForward = nil
+        chrome.windowsTakeKeysAgain = nil
         chrome.actions = nil
         close(target, overlay)
     }
@@ -505,6 +564,40 @@ enum PictureInPictureOverlayTests {
         expect(view.flightTarget != nil, "ordinary pointer motion recovers an interrupted PiP swipe")
     }
 
+    // promise: #1883
+    /// A cursor update can reach the window with a point in another window's coordinates (after a click on it, as the
+    /// pointer left for Cra's window), and read as the window's own it put a resize cursor where there was no edge. The
+    /// cursor goes by where the pointer is: the resize one on the window's edge, the arrow off the window.
+    @MainActor
+    private static func theCursorGoesByWhereThePointerIs() {
+        let (target, overlay) = pip()
+        defer { close(target, overlay) }
+        guard let view = overlay.contentView as? PictureInPictureOverlayView,
+              let original = CGEvent(source: nil)?.location else { return expect(false, "cursor fixture") }
+        defer {
+            _ = CGWarpMouseCursorPosition(original)
+            _ = CGAssociateMouseAndMouseCursorPosition(1)
+        }
+        let top = NSScreen.screens.first?.frame.maxY ?? 0
+        func pointer(at p: NSPoint) {
+            _ = CGWarpMouseCursorPosition(CGPoint(x: p.x, y: top - p.y))
+            spin(until: 0.3) { abs(NSEvent.mouseLocation.x - p.x) < 1 && abs(NSEvent.mouseLocation.y - p.y) < 1 }
+        }
+        func update(saying p: NSPoint) {
+            guard let e = NSEvent.mouseEvent(with: .mouseMoved, location: p, modifierFlags: [], timestamp: 0,
+                                             windowNumber: overlay.windowNumber, context: nil, eventNumber: 0, clickCount: 0,
+                                             pressure: 0) else { return expect(false, "a cursor update event") }
+            view.cursorUpdate(with: e)
+        }
+        let edge = NSPoint(x: overlay.frame.midX, y: overlay.frame.minY + PictureInPictureGesture.grip / 2)
+        pointer(at: edge)
+        update(saying: middle(of: overlay))
+        expect(NSCursor.current !== NSCursor.arrow, "the pointer on the bottom edge gets a resize cursor, whatever point the event says")
+        pointer(at: NSPoint(x: overlay.frame.midX, y: overlay.frame.minY - 120))
+        update(saying: overlay.convertPoint(fromScreen: edge))
+        expect(NSCursor.current === NSCursor.arrow, "the pointer off the window gets the arrow, though the event's point is on the edge")
+    }
+
     // MARK: Helpers
 
     private final class OffscreenWindow: NSWindow {
@@ -515,6 +608,26 @@ enum PictureInPictureOverlayTests {
     /// (pinches keep it inside), with the overlay as its child as the app lays it. AppKit hands a
     /// magnify only to a window that is ordered in, so both are, but fully transparent and
     /// click-through: nothing shows and the pointer goes past them.
+    // promise: #2530
+    /// ⌘` never picks the video's window. Chromium marks it as part of the window cycle, and macOS goes by that mark
+    /// even with Cra's "ignores the cycle" beside it, so Chromium's has to go. The overlay copies the window's.
+    @MainActor
+    private static func chromiumsWindowIsOutOfTheWindowCycle() {
+        let chrome = PictureInPictureChrome.shared
+        let window = chromiumWindow()
+        window.collectionBehavior.insert(.participatesInCycle)
+        chrome.videoEntered()
+        let overlay = window.childWindows?.first { $0 is PictureInPictureOverlay }
+        expect(overlay != nil, "the overlay is on Chromium's window")
+        for w in [window, overlay].compactMap({ $0 }) {
+            expect(w.collectionBehavior.contains(.ignoresCycle), "out of the window cycle: \(type(of: w))")
+            expect(!w.collectionBehavior.contains(.participatesInCycle), "Chromium's own mark is gone: \(type(of: w))")
+        }
+        expect(chrome.readout().contains("cycle=0"), "the readout says so: \(chrome.readout())")
+        chrome.videoLeft()
+        window.close()
+    }
+
     // promise: crash-pip-attach-exception
     /// AppKit can throw while it lays the overlay on Chromium's window, as a macOS 27.0 beta's remote view did and Cra
     /// quit. Caught, the attach is tried again a moment later, and the overlay goes on.
@@ -553,6 +666,99 @@ enum PictureInPictureOverlayTests {
         expect(!window.ignoresMouseEvents, "Chromium's window takes the pointer again")
         craAttachThrowsLeft = 0
         window.close()
+    }
+
+    // promise: #2400
+    /// Closing the video's tab closes its window without the video ever saying it left: the pinch helper ends all the
+    /// same. The helper here is a script in its place, which notes its start and the end of its input.
+    @MainActor
+    private static func thePinchHelperEndsWithTheWindow() {
+        let files = FileManager.default
+        let dir = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/CraPinchHelper.app/Contents/MacOS")
+        let up = dir.appendingPathComponent("up").path, down = dir.appendingPathComponent("down").path
+        let script = "#!/bin/sh\n: > '\(up)'\ncat > /dev/null\n: > '\(down)'\n"
+        guard (try? files.createDirectory(at: dir, withIntermediateDirectories: true)) != nil,
+              files.createFile(atPath: dir.appendingPathComponent("CraPinchHelper").path, contents: Data(script.utf8),
+                               attributes: [.posixPermissions: 0o755]) else { return expect(false, "the stand-in helper") }
+        defer { try? files.removeItem(at: Bundle.main.bundleURL.appendingPathComponent("Contents")) }
+        let window = chromiumWindow()
+        PictureInPictureChrome.shared.videoEntered()
+        spin(until: 30) { files.fileExists(atPath: up) }
+        expect(files.fileExists(atPath: up) && !files.fileExists(atPath: down), "the helper runs with a video's window up")
+        window.close()   // and no videoLeft()
+        spin(until: 30) { files.fileExists(atPath: down) }
+        expect(files.fileExists(atPath: down), "and ends as the window closes")
+    }
+
+    /// A video of another tab replaces the one that is out: its subtitles show, also when the first video's leaving is
+    /// heard after the second one's entering, and an answer the first page still owed changes nothing (Discussion #2485).
+    @MainActor
+    private static func subtitlesFollowTheVideoThatReplacedAnother() {
+        let chrome = PictureInPictureChrome.shared
+        var asked: [String: (String?) -> Void] = [:]
+        func enter(_ page: String) {
+            chrome.actions = PictureInPictureActions(backToTab: {}, togglePlayback: {}, skip: { _ in }, close: {},
+                                                     captions: { _, answer in asked[page] = answer })
+            chrome.videoEntered()
+        }
+        enter("first")
+        asked["first"]?(#"["From the first",""]"#)
+        expect(chrome.captions == "From the first", "the video's line shows: \(chrome.captions)")
+        let owed = asked["first"]
+        enter("second")
+        expect(chrome.captions.isEmpty, "the next video starts without the last one's line")
+        chrome.videoLeft()   // the first one's
+        asked["second"]?(#"["From the second",""]"#)
+        expect(chrome.captions == "From the second", "the video that is out keeps its subtitles: \(chrome.captions)")
+        owed?(#"["Late",""]"#)
+        expect(chrome.captions == "From the second", "a late answer of the first page's changes nothing: \(chrome.captions)")
+        chrome.actions = nil
+    }
+
+    /// No answer (the page is between documents) isn't the end: the same question goes out again a second later.
+    @MainActor
+    private static func aPageThatDoesNotAnswerIsAskedAgain() {
+        let chrome = PictureInPictureChrome.shared
+        var asked: [String] = []
+        var answer: (String?) -> Void = { _ in }
+        chrome.actions = PictureInPictureActions(backToTab: {}, togglePlayback: {}, skip: { _ in }, close: {},
+                                                 captions: { last, reply in asked.append(last); answer = reply })
+        chrome.videoEntered()
+        let said = #"["Before",""]"#
+        answer(said)
+        answer(nil)
+        expect(asked == ["", said], "not at once: \(asked)")
+        let end = Date().addingTimeInterval(5)
+        while asked.count < 3, Date() < end { RunLoop.main.run(until: Date().addingTimeInterval(0.05)) }
+        expect(asked == ["", said, said], "asked again for what follows the last line: \(asked)")
+        expect(chrome.captions == "Before", "the line stays meanwhile")
+        chrome.actions = nil
+    }
+
+    /// The lines are centred near the bottom, wrap inside the window, go up as the controls show, and take no click.
+    @MainActor
+    private static func subtitlesSitInTheWindowClearOfTheControls() {
+        let (target, overlay) = pip()
+        defer { close(target, overlay) }
+        target.setContentSize(NSSize(width: 480, height: 270))
+        overlay.setFrame(target.frame, display: false)
+        let captions = overlay.captions
+        guard let box = captions.subviews.first else { fatalError("the lines have a box") }
+        expect(captions.readout == "none" && box.isHidden, "no lines, no box")
+        captions.text = "Short"
+        expect(captions.readout == "Short" && !box.isHidden, "a line shows: \(captions.readout)")
+        expect(abs(box.frame.midX - captions.bounds.midX) <= 1, "centred: \(box.frame) in \(captions.bounds)")
+        let short = box.frame
+        captions.text = "A line of someone who talks on and on, much longer than the window is wide, so it has to wrap\nAnd another"
+        expect(captions.readout.hasSuffix(" / And another"), "both lines: \(captions.readout)")
+        expect(box.frame.height > short.height * 2 && box.frame.minY == short.minY, "it grows upwards: \(box.frame)")
+        expect(captions.bounds.contains(box.frame), "inside the window: \(box.frame)")
+        overlay.controls.debugShow()
+        captions.layoutSubtreeIfNeeded()
+        expect(box.frame.minY > short.minY, "the controls lift it: \(box.frame.minY)")
+        expect(captions.hitTest(NSPoint(x: box.frame.midX, y: box.frame.midY)) == nil, "a click goes through to the controls")
+        captions.text = ""
+        expect(captions.readout == "none", "the last line goes")
     }
 
     /// A stand-in for Chromium's Picture in Picture window, as chromiumWindow() finds it. Its own class, so the seal's
@@ -748,16 +954,19 @@ enum PictureInPictureOverlayTests {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         let v = NSScreen.main!.visibleFrame
         let (target, overlay) = pip()
+        let view = useManualPinchFrames(on: overlay)
         let margin: CGFloat = 10
         target.setFrameOrigin(NSPoint(x: v.maxX - margin - target.frame.width,
                                        y: v.maxY - margin - target.frame.height))
         pinchUsingLogicalDeltas([-0.34], at: middle(of: overlay), in: overlay)
-        RunLoop.main.run(until: Date().addingTimeInterval(0.12))
+        // By hand, not 0.12 s of the clock: on a busy Mac that could be before the return, or after it.
+        advancePinch(view, for: 0.12, step: 1.0 / 60) {}
         let duringReturn = target.frame
         expect(v.maxX - duringReturn.maxX > margin + 6, "the return is in progress")
         pinchUsingLogicalDeltas([0.14], at: middle(of: overlay), in: overlay)
         expect(target.frame == duringReturn, "a second pinch takes over without a jump")
-        waitForPinch(on: overlay)
+        advancePinch(view, for: 0.65, step: 1.0 / 60) {}
+        expect(!view.hasPinchMotion, "the second pinch has settled")
         expect(abs(target.frame.maxX - (v.maxX - margin)) <= 1 &&
                abs(target.frame.maxY - (v.maxY - margin)) <= 1, "the second pinch returns to the original corner")
         close(target, overlay)

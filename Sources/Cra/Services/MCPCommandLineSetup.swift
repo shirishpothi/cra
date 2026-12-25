@@ -53,19 +53,20 @@ enum MCPCommandLineSetup {
     }
 
     /// Writes what is missing or outdated, leaving files that aren't Cra's alone, and says what it did.
-    static func install() -> Report {
+    /// Pass `agentsEnabled: false` from `cra install` to remind the user to turn on local agents without changing the setting.
+    static func install(agentsEnabled: Bool? = nil) -> Report {
         var done: [String] = [], left: [String] = []
         let shown = { (url: URL) in url.path.replacingOccurrences(of: home.path, with: "~") }
         switch MCPCommandLineInstall.scriptState(contents(scriptURL), executable: executable) {
         case .unreadable:
-            left.append("\(shown(scriptURL)) is another program, so Cra left it")
+            left.append(L10n.tr("\(shown(scriptURL)) is another program, so Cra left it."))
         case .current:
             done.append(shown(scriptURL))
         case .absent, .outdated:
             if replace(scriptURL, with: MCPCommandLineInstall.script(executable: executable), mode: 0o755) {
                 done.append(shown(scriptURL))
             } else {
-                left.append("Cra couldn’t write \(shown(scriptURL))")
+                left.append(L10n.tr("Cra couldn’t write \(shown(scriptURL))."))
             }
         }
         var agents: [String] = []
@@ -73,26 +74,37 @@ enum MCPCommandLineSetup {
             let file = home.appendingPathComponent(folder.path).appendingPathComponent("SKILL.md")
             switch MCPCommandLineInstall.skillState(contents(file), skill: skill) {
             case .unreadable:
-                left.append("\(shown(file.deletingLastPathComponent())) is another skill, so Cra left it")
+                left.append(L10n.tr("\(shown(file.deletingLastPathComponent())) is another skill, so Cra left it."))
             case .current:
                 agents.append(folder.agent)
             case .absent, .outdated:
-                if replace(file, with: skill, mode: 0o644) { agents.append(folder.agent) } else { left.append("Cra couldn’t write \(shown(file))") }
+                if replace(file, with: skill, mode: 0o644) { agents.append(folder.agent) } else { left.append(L10n.tr("Cra couldn’t write \(shown(file)).")) }
             }
         }
-        var message = done.isEmpty ? "" : "Installed \(done.joined(separator: ", "))"
-        if !agents.isEmpty {
-            message += (message.isEmpty ? "Installed" : " and") + " the skill for " + ListFormatter.localizedString(byJoining: agents) + "."
-        } else if !message.isEmpty {
-            message += "."
+        let installed = done.joined(separator: ", ")
+        let list = ListFormatter()
+        list.locale = L10n.locale
+        let names = list.string(from: agents) ?? agents.joined(separator: ", ")
+        var said: [String] = []
+        switch (done.isEmpty, agents.isEmpty) {
+        case (false, false): said.append(L10n.tr("Installed \(installed) and the skill for \(names)."))
+        case (false, true): said.append(L10n.tr("Installed \(installed)."))
+        case (true, false): said.append(L10n.tr("Installed the skill for \(names)."))
+        case (true, true): break
         }
-        if !left.isEmpty { message += (message.isEmpty ? "" : " ") + left.joined(separator: ". ") + "." }
+        said += left
         let path = ProcessInfo.processInfo.environment["PATH"] ?? ""
         let bin = home.appendingPathComponent(MCPCommandLineInstall.binFolder).path
         if !done.isEmpty, !path.split(separator: ":").contains(Substring(bin)) {
-            message += " If your shell can’t find \(command), add ~/\(MCPCommandLineInstall.binFolder) to your PATH."
+            said.append(L10n.tr("If your shell can’t find \(command), add ~/\(MCPCommandLineInstall.binFolder) to your PATH."))
         }
-        return Report(ok: left.isEmpty, message: message)
+        var message = said.joined(separator: " ")
+        let ok = left.isEmpty
+        if ok, agentsEnabled == false {
+            message += (message.isEmpty ? "" : "\n")
+                + L10n.tr("Local agents are off in Cra. Turn on Settings ▸ AI ▸ Agents ▸ Allow local agents to control Cra before using \(command).")
+        }
+        return Report(ok: ok, message: message)
     }
 
     /// A file's bytes, nil when it doesn't exist. A link counts as someone else's file: it is read as itself.

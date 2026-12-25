@@ -61,7 +61,7 @@ url = f"http://127.0.0.1:{server.server_port}/"
 # A home whose cra is installed from an older place: Cra brings its own files up to date at launch and leaves the rest.
 home = folder / "home"
 (home / ".local/bin").mkdir(parents=True)
-# Matches MCPCommandLineInstall.scriptMarker (Settings ▸ Agents); e9577faf mismatched this fixture with "Settings ▸ AI ▸ Agents".
+# Legacy scriptMarker (MCPCommandLineInstall.legacyScriptMarkers): Cra upgrades it to the current marker and executable at launch.
 (home / ".local/bin/cra").write_text("#!/bin/sh\n# Written by Cra (Settings ▸ Agents ▸ Command line). Cra rewrites this file.\nexec '/Volumes/Old/Cra.app/Contents/MacOS/Cra' --cli \"$@\"\n")
 (home / ".claude/skills/cra").mkdir(parents=True)
 (home / ".claude/skills/cra/SKILL.md").write_text("---\nname: cra\n---\n<!-- Written by Cra. old version -->\n")
@@ -118,7 +118,9 @@ try:
             return True
     check("Cra listens", eventually(listening, 90))
     check("an installed cra from an older place runs this Cra after launch",
-          eventually(lambda: f"exec '{exe}' --cli" in (home / ".local/bin/cra").read_text(), 10), (home / ".local/bin/cra").read_text())
+          eventually(lambda: f"exec '{exe}' --cli" in (home / ".local/bin/cra").read_text()
+                     and "# Written by Cra (Settings ▸ AI ▸ Agents ▸ Command line). Cra rewrites this file." in (home / ".local/bin/cra").read_text(), 10),
+          (home / ".local/bin/cra").read_text())
     skill = subprocess.run([exe, "--cli", "skill"], env=env, capture_output=True, text=True).stdout
     check("Cra's older skill is this version's", eventually(lambda: (home / ".claude/skills/cra/SKILL.md").read_text() + "\n" == skill, 10))
     check("someone else's skill and missing folders are left alone",
@@ -143,9 +145,18 @@ try:
     check("a windowless page is there for the next command",
           cli("page_wait", "tabId=" + hidden, "text=Hello from the fixture").returncode == 0
           and "Hello from the fixture" in value(cli("page_read", "tabId=" + hidden))["text"])
-    check("the next command lists it as its own", any(t["id"] == hidden for t in value(cli("tabs_list"))))
+    check("the next command lists it as its own", any(t["id"] == hidden and t.get("owned") is True for t in value(cli("tabs_list"))))
+    default_tabs = value(cli("tabs_list"))
+    explicit_false = value(cli("tabs_list", "ownedOnly=false"))
+    check("tabs_list ownedOnly=false matches default tabs_list",
+          [t["id"] for t in explicit_false] == [t["id"] for t in default_tabs], (explicit_false, default_tabs))
+    owned_only = value(cli("tabs_list", "ownedOnly=true"))
+    check("tabs_list ownedOnly=true returns only this session's owned tabs",
+          [t["id"] for t in owned_only] == [hidden] and all(t.get("owned") is True for t in owned_only), owned_only)
     other = value(cli("--session", "other", "tabs_list"))
     check("another session doesn't see it", not any(t["id"] == hidden for t in other))
+    other_owned = value(cli("--session", "other", "tabs_list", "ownedOnly=true"))
+    check("another session's ownedOnly=true is empty before it opens a tab", other_owned == [], other_owned)
     # Another program running cra (here a second Python between this suite and the shell) has sessions of its own,
     # whatever name it gives: the session belongs to who runs the command, from the socket.
     import sys
@@ -158,6 +169,10 @@ try:
     tab = value(cli("tab_open", "url=" + url, "select=true"))["tabId"]
     cli("page_wait", "tabId=" + tab, "text=Hello")
     pane = value(cli("tab_open", "url=" + url, "splitWith=" + tab, "select=true"))["tabId"]
+    owned_with_sidebar = value(cli("tabs_list", "ownedOnly=true"))
+    check("tabs_list ownedOnly=true includes owned sidebar tabs, split panes, and windowless tabs",
+          {t["id"] for t in owned_with_sidebar} == {hidden, tab, pane}
+          and all(t.get("owned") is True for t in owned_with_sidebar), owned_with_sidebar)
     other_close = cli("--session", "other", "tab_close", "tabId=" + pane)
     check("another session can't close the pane", other_close.returncode == 1, other_close)
     check("the session that opened the pane closes it in a later command", cli("tab_close", "tabId=" + pane).returncode == 0)

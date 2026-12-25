@@ -39,6 +39,21 @@ public enum TrafficLightLayout {
         return same && abs((lights[1].x - lights[0].x) - (lights[2].x - lights[1].x)) < 0.5
     }
 
+    /// How high in the window a press on a traffic light goes to AppKit, when the light hangs below the title bar AppKit
+    /// keeps it in: AppKit gives a press under that bar to the window's content, so the light did nothing there (GitHub
+    /// #2507). Cra's title row is taller than the bar, 32 pt on macOS 26 and 28 pt before: with the sidebar slid out,
+    /// macOS 15's lights had their middle under it. The middle of the light's part in the bar; nil for a press the bar
+    /// takes as it is, one on no light, and a light with nothing in the bar. Points from the window's bottom left.
+    /// - Parameters:
+    ///   - lights: the frames of the lights that show.
+    ///   - barBottom: the title bar's lower edge.
+    public static func pressHeight(x: Double, y: Double, lights: [Light], barBottom: Double) -> Double? {
+        guard y < barBottom,
+              let light = lights.first(where: { x >= $0.x && x < $0.x + $0.width && y >= $0.y && y < $0.y + $0.height }) else { return nil }
+        let top = light.y + light.height
+        return top > barBottom ? (barBottom + top) / 2 : nil
+    }
+
     /// Whether the buttons AppKit drew are that macOS's own. AppKit picks them by the SDK a binary records: 0.1.59
     /// recorded SDK 14.0 (Xcode 27.2's `swift build`) and got macOS 14's flat buttons, 20 pt apart, on macOS 26
     /// (GitHub #876). `pitch` is the gap between the close and minimize buttons' left edges.
@@ -68,6 +83,30 @@ public enum TrafficLightLayout {
     ///   - fullScreenChanged: AppKit has just entered, left or failed to enter or leave full screen.
     public static func setsWindowButtons(hidden: Bool, applied: Bool, fullScreenChanged: Bool) -> Bool {
         hidden != applied || fullScreenChanged
+    }
+
+    /// Whether the window's buttons ride a slide of the docked sidebar (⌘S) in its top row, as Arc's do, instead of
+    /// fading where they rest: shown as the slide in starts, they come in from the window's edge with it; hidden only
+    /// once the slide out ends, they go out with it (GitHub #2022). They faded in place over 85 ms while the sidebar
+    /// and its icons slid, so on ⌘S they were at their spot at once. A sidebar going into the floating panel (held open
+    /// over a window with no tab, #483) hands over to the panel's own buttons, and with a page in full screen the window
+    /// has no lights to move: both keep the fade.
+    public static func windowButtonsRideSlide(sidebarFloats: Bool, pageFullScreen: Bool) -> Bool {
+        !sidebarFloats && !pageFullScreen
+    }
+
+    /// How far the window's buttons sit from their docked spot while they ride a slide (`windowButtonsRideSlide`): as
+    /// far as the sidebar's edge is from where it docks, on either side (#464). Negative on the left, coming in or going
+    /// out; 0 once docked.
+    public static func slideShift(sidebarX: Double, dockedX: Double) -> Double {
+        sidebarX - dockedX
+    }
+
+    /// How far across the window's buttons go from their docked spot for a floating sidebar drawn in the window, whose top
+    /// row they stand in: as far as it rests from where it docks, on either side (#464). `retreat` is how far it has
+    /// backed out by its own edge for the Library coming in, which takes them with it.
+    public static func floatingShift(sidebarX: Double, dockedX: Double, retreat: Double, side: SidebarSide) -> Double {
+        sidebarX - dockedX + (side == .right ? retreat : -retreat)
     }
 
     /// What the floating sidebar's panel is to full screen. In a window it is full-screen capable, which is what gives

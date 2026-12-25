@@ -1,4 +1,4 @@
-import CraCEF
+import CraEngine
 import Foundation
 
 /// A tab container's folder has the profiles' extensions, with their data (ContainerExtensions; Discord, Macstein23
@@ -23,10 +23,10 @@ extension ExtensionStore {
         } catch { CraLog.note("container extensions: could not save (\(error.localizedDescription))") }
     }
 
-    /// The Web Store extensions each profile folder has.
-    var webStoreIDsByProfile: [String: Set<String>] {
+    /// The extensions each profile folder has that Cra can put in a container: the Web Store's, and uBlock Origin.
+    var installableIDsByProfile: [String: Set<String>] {
         var byProfile: [String: Set<String>] = [:]
-        for e in entries where e.managedByChrome && e.fromWebStore {
+        for e in entries where e.managedByChrome && e.source != nil {
             for p in e.profiles ?? [] { byProfile[p, default: []].insert(e.extensionID) }
         }
         return byProfile
@@ -34,7 +34,7 @@ extension ExtensionStore {
 
     /// What every container's folder gets: each profile's Web Store extensions, off where every profile has it off.
     var containerWanted: (has: Set<String>, off: Set<String>) {
-        let byProfile = webStoreIDsByProfile
+        let byProfile = installableIDsByProfile
         var off: [String: Set<String>] = [:]
         for e in entries { for p in e.disabledProfiles { off[p, default: []].insert(e.extensionID) } }
         return ContainerExtensions.wanted(profileHas: byProfile, profileOff: off)
@@ -77,7 +77,7 @@ extension ExtensionStore {
         let removed = Set(plan.uninstall.filter { uninstallShared($0, profile: folder, using: browser) })
         for id in plan.turnOn + plan.turnOff {
             let on = plan.turnOn.contains(id)
-            let ok = CraCEFRuntime.setExtensionEnabled(id, enabled: on, profilePath: Self.profilePath(folder))
+            let ok = CraEngineRuntime.setExtensionEnabled(id, enabled: on, profilePath: Self.profilePath(folder))
             CraLog.note("container extension \(id): \(on ? "on" : "off") in \(folder) as in the profiles\(ok ? "" : " (refused)")")
         }
         for id in plan.install where !sharedAsked.contains("\(folder)/\(id)") {
@@ -96,7 +96,7 @@ extension ExtensionStore {
         var next = containerRecord
         // A container that's gone: what Cra put in its folder is no one's to remove now.
         if next.keep(only: Set(containers)) { saveContainerRecord(next) }
-        for folder in containers where CraCEFRuntime.loadState(ofProfile: Self.profilePath(folder)) == 2 {
+        for folder in containers where CraEngineRuntime.loadState(ofProfile: Self.profilePath(folder)) == 2 {
             reconcileContainer(folder)
         }
     }

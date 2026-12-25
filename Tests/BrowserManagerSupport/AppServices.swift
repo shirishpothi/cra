@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 
 /// Records each sheet the manager puts up; a test answers it with `answer(_:)` or closes it.
 @MainActor final class AppDialog {
@@ -40,7 +40,7 @@ typealias PermissionPopover = AppDialog
 
 // Unrelated shell services required to typecheck the complete production manager.
 // The tab store deliberately remains observable so stale callbacks can be asserted.
-struct TestTab { var url: String; var savedTitle = ""; var muted = false; var faviconKey: String?; var themeColor: String?; var activeTabBeforeCreationID: UUID? }
+struct TestTab { var url: String; var savedTitle = ""; var muted = false; var faviconKey: String?; var themeColor: String?; var activeTabBeforeCreationID: UUID?; var referrerID: UUID? }
 struct TestItem {
     let id: UUID
     var tab: TestTab?
@@ -57,6 +57,16 @@ enum TestRoot { case today }
     var styles: [String: String] = [:]
     var procedurals: [String: [String]] = [:]
     func isPaused(url: String) -> Bool { false }
+    /// Settings ▸ Privacy ▸ Ad blocker, as a case sets it.
+    var adBlocker = AdBlocker.cra
+    func blocks(on engine: PageEngine) -> Bool { adBlocker.blocker(on: engine) == .cra }
+    /// The pop-ups a case's `$popup` rules stop, by address, and the page each was asked from (PopupFilters).
+    var stoppedPopups: Set<String> = []
+    private(set) var popupOpeners: [String] = []
+    func blocksPopup(url: String, opener: String) -> Bool {
+        popupOpeners.append(opener)
+        return stoppedPopups.contains(url)
+    }
     func style(for host: String) -> String { styles[host] ?? "" }
     func procedural(for host: String) -> [String] { procedurals[host] ?? [] }
 }
@@ -86,6 +96,9 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
         var splitMiddleClickAddsPane = false
         /// Settings ▸ Links ▸ "Open background tabs below the current tab" (#532), on by default.
         var backgroundTabsBelowCurrent = true
+        /// Settings ▸ Links ▸ "Keep links in pinned folders", off by default.
+        var linksStayInPinnedFolders = false
+        var reuseExistingTabs = false
         /// Settings ▸ Tabs ▸ "New tabs at the top", on by default.
         var newTabsAtTop = true
         /// Settings ▸ Tabs ▸ "Always keep these sites active" (#458), by host; AppSettings matches subdomains.
@@ -141,6 +154,16 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
     var itemContainers: [UUID: TabContainer] = [:]
     func container(ofItem id: UUID) -> TabContainer? { itemContainers[id] }
     var itemSpaces: [UUID: UUID] = [:]
+    func reusableTab(for url: String, in spaceID: UUID, referrer: UUID? = nil, fresh: Bool = false,
+                     window: UUID? = nil) -> UUID? {
+        guard settings.reuseExistingTabs, !isStandalone(window: window), !isStandalone(space: spaceID) else { return nil }
+        let profile = referrer.flatMap { profilePath(item: $0) } ?? profilePath(space: spaceID)
+        let candidates = items.values.filter { itemSpaces[$0.id] == spaceID }.compactMap { item -> TabReuse.Candidate? in
+            guard let tab = item.tab else { return nil }
+            return TabReuse.Candidate(id: item.id, url: tab.url, profile: profilePath(item: item.id))
+        }
+        return TabReuse.match(url, profile: profile, candidates: candidates)
+    }
     /// Favorites every space shares (#154): as SidebarStore's, one is in the window's space.
     var sharedFavoriteItems: Set<UUID> = []
     func spaceID(ofItem id: UUID) -> UUID? { sharedFavoriteItems.contains(id) ? focusedSpace : itemSpaces[id] }
@@ -194,8 +217,18 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
         tabGroupSlotRequests.append(source)
         return tabGroupSlot
     }
+    /// Settings ▸ Links ▸ "Keep links in pinned folders": the sources asked for, in order, each answered with
+    /// `pinnedFolderSlot` (nil: the source isn't in a pinned folder); CraCore's LinkTabPlacementTests pin the rule.
+    var pinnedFolderSlotRequests: [UUID] = []
+    var pinnedFolderSlot: LinkSlot?
+    func pinnedFolderLinkSlot(for source: UUID) -> LinkSlot? {
+        pinnedFolderSlotRequests.append(source)
+        return pinnedFolderSlot
+    }
     /// The error page's title a tab's row shows while it shows one (SidebarItem.errorPageTitle), never saved.
     var errorPageTitles: [UUID: String] = [:]
+    func setMuted(_ id: UUID, _ muted: Bool) { items[id]?.tab?.muted = muted }
+
     func updateTab(_ id: UUID, url: String? = nil, title: String? = nil, errorPage: Bool = false) {
         if let url { items[id]?.tab?.url = url }
         guard let title else { return }
@@ -211,6 +244,7 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
     var retitled: [(url: String, title: String)] = []
     func retitleVisit(url: String, title: String) { retitled.append((url, title)) }
     func clearHistory(_ range: BrowsingDataClear.Range) {}
+    func forgetPagesDeletedInHistory(_ urls: [String], profilePath: String?) {}
     /// The tabs selected, in order (Picture in Picture's Back to Tab selects; Minimize doesn't),
     /// and the space each selection asked for (#843).
     private(set) var selections: [UUID] = []
@@ -255,7 +289,7 @@ enum LinkTabPlacement { typealias Slot = SidebarStore.LinkSlot }
         let sid = space ?? focusedSpace
         spaces.insert(sid)
         let previous = selectedTabPerSpace[sid]
-        let item = TestItem(id: UUID(), tab: TestTab(url: url, activeTabBeforeCreationID: previous))
+        let item = TestItem(id: UUID(), tab: TestTab(url: url, activeTabBeforeCreationID: previous, referrerID: referrer))
         items[item.id] = item
         createdAt[item.id] = (parent, index)
         itemSpaces[item.id] = sid
@@ -292,6 +326,8 @@ enum BrowsingDataClear {
 }
 enum TabSwitcherMetrics { static let thumbnail = NSSize(width: 320, height: 200) }
 enum HitchMonitor { static func mark(_ event: String) {} }
+/// BrowserManager wakes a profile's sleeping filter worker when a page opens (#2145); the harness has no filters.
+enum ChromiumFilterLists { @MainActor static func syncIfNeeded(for browser: CraBrowser) {} }
 /// A committed page lets its own redirect to another app ask once again (#560); no sheets here.
 @MainActor enum AppLinkPrompt { static func pageLoaded(_ browser: CraBrowser) {} }
 @MainActor
@@ -340,6 +376,7 @@ struct PictureInPictureActions {
     var seek: (Double) -> Void
     var close: () -> Void
     var minimize: () -> Void = {}
+    var captions: (String, @escaping (String?) -> Void) -> Void = { _, _ in }
 }
 final class PictureInPictureChrome {
     static let shared = PictureInPictureChrome()
@@ -347,6 +384,8 @@ final class PictureInPictureChrome {
     var isPlaying = false
     var time: (position: Double, duration: Double) = (0, 0)
     var address = ""
+    /// Whether Chromium's video window is up (#2210): a test puts one up or takes it away.
+    var windowUp = false
     func videoEntered() {}
     func videoLeft() {}
 }
@@ -373,6 +412,8 @@ final class WebKitBrowser: CraBrowser {
     /// Another tab's video went into Picture in Picture (#1309): how many times this page was asked to take its back.
     var leftPictureInPicture = 0
     func leavePictureInPicture() { leftPictureInPicture += 1 }
+    /// The island player's artwork (#2045): the real page fetches it without cookies; here there is nothing to fetch.
+    func fetchArtwork(_ url: URL) async -> Data? { nil }
 }
 /// WebKit's stores (Sources/Cra/Services/WebKit/WebKitStores.swift): here only what was copied in.
 @MainActor
@@ -383,9 +424,11 @@ enum WebKitStores {
         done()
     }
     static func clear(_ clear: BrowsingDataClear.WebKitClear, profilePath: String?) {}
+    static func profileKey(_ profilePath: String?) -> String { profilePath ?? "Default" }
 }
 
-/// The engine Cra runs on (Sources/Cra/App/EngineFramework.swift): the Chromium engine here.
-enum EngineFramework {
-    static let isChromiumEngine = true
+/// The extensions a page that won't load may wait for (extension-busy-stalls-pages.scenario runs the real one).
+@MainActor
+enum ExtensionPulseCheck {
+    static func checkForStalledPage(_ browser: CraBrowser) {}
 }

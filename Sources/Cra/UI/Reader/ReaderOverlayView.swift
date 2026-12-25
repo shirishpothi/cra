@@ -37,8 +37,8 @@ final class ReaderOverlayView: NSView, WKNavigationDelegate, WKUIDelegate {
         configuration.defaultWebpagePreferences.allowsContentJavaScript = false
         configuration.websiteDataStore = .nonPersistent()
         web = ReaderWebView(frame: .zero, configuration: configuration)
-        aa = ReaderChromeButton(symbol: "textformat.size", help: "Reader Settings")
-        close = ReaderChromeButton(symbol: "xmark", help: "Hide Reader (⌥⌘R)")
+        aa = ReaderChromeButton(symbol: "textformat.size", help: L10n.tr("Reader Settings"))
+        close = ReaderChromeButton(symbol: "xmark", help: L10n.tr("Hide Reader (⌥⌘R)"))
         super.init(frame: .zero)
         wantsLayer = true
         web.navigationDelegate = self
@@ -62,7 +62,7 @@ final class ReaderOverlayView: NSView, WKNavigationDelegate, WKUIDelegate {
         }
         setAccessibilityElement(true)
         setAccessibilityRole(.group)
-        setAccessibilityLabel("Reader")
+        setAccessibilityLabel(L10n.tr("Reader"))
     }
 
     required init?(coder: NSCoder) { fatalError("init(coder:) is not used") }
@@ -245,8 +245,8 @@ final class ReaderSettingsController: NSViewController {
         font.target = self
         font.action = #selector(pickFont)
 
-        for (b, symbol, help, action) in [(smaller, "textformat.size.smaller", "Smaller Text", #selector(shrink)),
-                                          (larger, "textformat.size.larger", "Larger Text", #selector(grow))] {
+        for (b, symbol, help, action) in [(smaller, "textformat.size.smaller", L10n.tr("Smaller Text"), #selector(shrink)),
+                                          (larger, "textformat.size.larger", L10n.tr("Larger Text"), #selector(grow))] {
             b.image = NSImage(systemSymbolName: symbol, accessibilityDescription: help)
             b.bezelStyle = .rounded
             b.toolTip = help
@@ -275,8 +275,8 @@ final class ReaderSettingsController: NSViewController {
             button.isBordered = false
             button.imagePosition = .imageAbove
             button.image = Self.swatch(theme, selected: false)
-            button.font = .systemFont(ofSize: 11)
-            button.setAccessibilityLabel(theme.title + " page")
+            button.font = .systemFont(ofSize: Design.TypeSize.caption)
+            button.setAccessibilityLabel(theme.title)
             themes.addArrangedSubview(button)
         }
         for control in [font, width] {
@@ -302,10 +302,10 @@ final class ReaderSettingsController: NSViewController {
             control.widthAnchor.constraint(equalToConstant: contentWidth).isActive = true
             stack.setCustomSpacing(14, after: control)
         }
-        row("Text Size", size)
-        row("Font", font)
-        row("Column Width", width)
-        row("Page", themes)
+        row(L10n.tr("Text Size"), size)
+        row(L10n.tr("Font"), font)
+        row(L10n.tr("Width"), width)
+        row(L10n.tr("Page"), themes)
         view = stack
         show(settings)
     }
@@ -319,9 +319,9 @@ final class ReaderSettingsController: NSViewController {
             let theme = ReaderSettings.Theme.allCases[button.tag]
             let selected = theme == settings.theme
             button.image = Self.swatch(theme, selected: selected)
-            button.setAccessibilityValue(selected ? "Selected" : "Unselected")
+            button.setAccessibilitySelected(selected)
         }
-        sizeLabel.stringValue = "\(Int(settings.shownSize)) pt"
+        sizeLabel.stringValue = L10n.tr("\(Int(settings.shownSize)) pt")
         smaller.isEnabled = settings.canShrink
         larger.isEnabled = settings.canGrow
     }
@@ -329,6 +329,16 @@ final class ReaderSettingsController: NSViewController {
     private func change(_ new: ReaderSettings) {
         show(new)
         changed(new)
+    }
+
+    /// cra://debug?readerMenu=<label>: the page's themes, the picked one starred, and how many controls are narrower
+    /// than their text ("Automatic Light Sepia* Dark cut=0").
+    var readout: String {
+        view.setFrameSize(view.fittingSize)
+        view.layoutSubtreeIfNeeded()
+        let buttons = themes.arrangedSubviews.compactMap { $0 as? NSButton }
+        let cut = (buttons + [font, width]).filter { $0.frame.width < $0.intrinsicContentSize.width }.count
+        return buttons.map { $0.title + ($0.isAccessibilitySelected() ? "*" : "") }.joined(separator: " ") + " cut=\(cut)"
     }
 
     @objc private func pickFont() { var s = settings; s.font = ReaderSettings.Font.allCases[max(0, font.selectedSegment)]; change(s) }

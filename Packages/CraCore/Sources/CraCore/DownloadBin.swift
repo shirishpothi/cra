@@ -30,6 +30,10 @@ public enum DownloadBin {
     /// The file shows on the bin once its download has stopped running; until then the badge stands in its place.
     public static func showsFile(running: Bool) -> Bool { !running }
 
+    /// Whether the badge marks a download that finished with a check before it goes. Arc's doesn't (#1747): the badge
+    /// fades as the file lands on the bin, finished or not. Cra popped a check in for 1.2 s.
+    public static func marksFinish(finished: Bool) -> Bool { false }
+
     /// Arc's download animation, the bin and the download's row in the downloads list, for a download that has just
     /// started. With "Ask Where to Save Each File" they wait for the save panel's answer: a download with no file name
     /// yet is still asking (Chromium reports it before the panel opens), and one cancelled there never gets a name.
@@ -53,8 +57,11 @@ public enum DownloadBin {
     /// window full screen on another Space (still visible to AppKit), the flight's panel, a child window of it, switched
     /// to that Space and back while Cra was active: the first download from each new Little Window (#1459, Sztaba's
     /// video on 0.1.71). The file still lands on the button; only the throw is left out.
-    public static func flies(windowVisible: Bool, onActiveSpace: Bool, libraryShown: Bool) -> Bool {
-        windowVisible && onActiveSpace && libraryShown
+    ///
+    /// A download that an address started (typed, or opened from another app) wasn't clicked anywhere, so nothing is
+    /// thrown from the pointer; the badge just lands (#1747).
+    public static func flies(windowVisible: Bool, onActiveSpace: Bool, libraryShown: Bool, openedByAddress: Bool = false) -> Bool {
+        windowVisible && onActiveSpace && libraryShown && !openedByAddress
     }
 
     /// The Library page a click on the button opens: Downloads while the bin is up, else the page last shown.

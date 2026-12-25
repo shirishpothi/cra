@@ -1,5 +1,4 @@
-// profile_prefs.h says what this is. Each setting says why Cra sets it where the CEF bridge did
-// (Sources/CraCEF/CraCEF.mm, ApplyProfilePreferences and the secure DNS observers).
+// profile_prefs.h says what this is. Each setting says why Cra sets it.
 
 #include "cra/profile_prefs.h"
 
@@ -176,7 +175,12 @@ class Profiles : public ProfileManagerObserver, public ProfileObserver {
     for (Profile* profile : manager_->GetLoadedProfiles()) {
       Added(profile, /*notify=*/false);
     }
-    local_state_.Init(g_browser_process->local_state());
+    PrefService* local_state = g_browser_process->local_state();
+    // scripts/build-chromium.sh keeps enable_background_mode on (Chromium 157+ asserts it); keep it off at runtime.
+    if (local_state && local_state->FindPreference(prefs::kBackgroundModeEnabled)) {
+      local_state->SetBoolean(prefs::kBackgroundModeEnabled, false);
+    }
+    local_state_.Init(local_state);
     for (const char* name : {"dns_over_https.mode", "dns_over_https.templates"}) {
       local_state_.Add(name, base::BindRepeating(&NotifySecureDNS));
     }
@@ -232,7 +236,7 @@ class Profiles : public ProfileManagerObserver, public ProfileObserver {
     registrar->Add("extensions.settings", base::BindRepeating(&NotifyExtensionSettings));
     registrar->Add(prefs::kBrowserColorScheme, base::BindRepeating(&WebsiteAppearanceChanged, base::Unretained(profile)));
     prefs_[profile] = std::move(registrar);
-    // The app hears about every profile but Default, which loads first (as from the CEF bridge).
+    // The app hears about every profile but Default, which loads first.
     if (notify && g_profile_loaded && profile->GetBaseName().value() != "Default") {
       NSString* path = base::SysUTF8ToNSString(profile->GetPath().value());
       dispatch_async(dispatch_get_main_queue(), ^{

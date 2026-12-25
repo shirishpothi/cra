@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 
 /// Settings ▸ Advanced ▸ "Full-screen videos in their own Space" (FullscreenVideoSpaces, not in Arc): a page in its own
 /// full screen, alone in a window that is full screen on a Space of its own, beside its browser window's. The page
@@ -42,7 +42,7 @@ final class VideoSpaceWindow: NSObject, NSWindowDelegate {
         window.titleVisibility = .hidden
         window.backgroundColor = .black
         window.appearance = NSAppearance(named: .darkAqua)
-        window.title = title.isEmpty ? "Video" : title
+        window.title = title.isEmpty ? L10n.tr("Video") : title
         window.contentView = content
         // Auxiliary while it opens, so it shows over a browser window that is itself full screen (#277); primary for
         // its own Space as it goes full screen, as a Little Window's page does.

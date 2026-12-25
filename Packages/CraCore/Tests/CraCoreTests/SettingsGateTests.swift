@@ -26,7 +26,7 @@ struct SettingsGateTests {
     /// With defaults, the rows whose setting is on by default show, the others wait.
     @Test func defaults() {
         let open = Set(SettingsGate.allCases.filter { $0.isOpen(state()) })
-        #expect(open == [.peekInEveryTab, .playerTint, .playerArtwork])
+        #expect(open == [.peekInEveryTab, .playerTint, .playerArtwork, .blockLists])
     }
 
     @Test func eachGateFollowsItsSetting() {
@@ -45,6 +45,21 @@ struct SettingsGateTests {
         #expect(!SettingsGate.playerArtwork.isOpen(state { $0.sidebarPlayer = false }))
         #expect(SettingsGate.agentGlow.isOpen(state(agents: true)))
         #expect(!SettingsGate.agentGlow.isOpen(state(agents: false)))
+        #expect(SettingsGate.agentShowsWork.isOpen(state(agents: true)))
+        #expect(!SettingsGate.agentShowsWork.isOpen(state(agents: false)))
+    }
+
+    /// Every row under "What agents may do" hides when local agents are off, so each must have a gate.
+    @Test func everyAgentAccessRowHasAGate() throws {
+        let rows = SettingsIndex.entries.filter { $0.page == .agents && $0.section == "What agents may do" && $0.marked }
+        #expect(!rows.isEmpty)
+        for row in rows {
+            let gate = try #require(SettingsGate.gate(titled: row.title), "\(row.title) needs a SettingsGate")
+            #expect(gate.parent == "What agents may do")
+            #expect(!gate.isOpen(state(agents: false)))
+            #expect(gate.isOpen(state(agents: true)))
+            #expect(SettingsGate.target(for: row, in: state(agents: false)).highlight == "What agents may do")
+        }
     }
 
     /// A search for a hidden row lights the one it hangs on; shown, it lights itself; rows with no gate are as before.
@@ -56,6 +71,42 @@ struct SettingsGateTests {
         let plain = SettingsEntry(tab: .system, page: .environment, section: "Memory", title: "Free memory when the Mac runs short", detail: "", marked: true)
         #expect(SettingsGate.target(for: plain, in: state()).highlight == plain.title)
         #expect(SettingsGate.target(for: plain, in: state()).place == SettingsPlace(.environment))
+    }
+
+    /// The rows behind Block lists ▸ Advanced… are on a sheet: picking one in a search opens it, as nothing on the
+    /// Privacy page itself could be lit (found with Duro's report on Discord, 23 Dec 2026).
+    @Test(arguments: ["Built-in lists", "AdAway", "Anudeep’s Blacklist", "Filter lists", "Manage lists", "Add List…",
+                      "Custom filters", "Use my filters", "My filters"])
+    func aRowOnTheBlockListsSheetOpensTheSheet(title: String) throws {
+        let row = try #require(SettingsIndex.entries.first { $0.tab == .privacy && $0.title == title })
+        #expect(row.sheet == .blockLists)
+        let found = SettingsGate.target(for: row, in: state())
+        #expect(found.place == SettingsPlace(.privacy) && found.sheet == .blockLists)
+        #expect(found.highlight == row.target && found.highlight != nil)
+        // With uBlock Origin chosen there is no Advanced…: the search lights the choice instead.
+        let ublock = SettingsGate.target(for: row, in: state { $0.adBlocker = .uBlockOrigin })
+        #expect(ublock.place == SettingsPlace(.privacy) && ublock.sheet == nil && ublock.highlight == "Ad blocker")
+    }
+
+    /// Only that sheet's rows open it: everything else on Privacy, DNS over HTTPS below it in the file too, is on the page.
+    @Test func rowsOnThePageOpenNoSheet() throws {
+        for title in ["Ad blocker", "Block lists", "DNS over HTTPS", "Crash reports"] {
+            let row = try #require(SettingsIndex.entries.first { $0.tab == .privacy && $0.title == title }, "\(title)")
+            #expect(row.sheet == nil, "\(title)")
+            #expect(SettingsGate.target(for: row, in: state()).sheet == nil, "\(title)")
+        }
+        #expect(SettingsIndex.entries.first { $0.title == "DNS over HTTPS" }?.section == "Connection security")
+        #expect(SettingsIndex.entries.allSatisfy { $0.sheet == nil || $0.tab == .privacy })
+    }
+
+    /// Block lists shows with Cra's own blocker only, and Your lists once there is one.
+    @Test func blockListRowsFollowTheirSettings() throws {
+        #expect(!SettingsGate.blockLists.isOpen(state { $0.adBlocker = .uBlockOrigin }))
+        let yours = try #require(SettingsIndex.entries.first { $0.title == "Your lists" })
+        #expect(SettingsGate.target(for: yours, in: state()).highlight == "Manage lists")
+        #expect(SettingsGate.target(for: yours, in: state()).sheet == .blockLists)
+        let added = state { $0.setFilterList("https://example.org/list.txt", enabled: true) }
+        #expect(SettingsGate.target(for: yours, in: added).highlight == "Your lists")
     }
 
     /// Hide the toolbar until you need it is on Design ▸ Pages; hidden, a search for it goes to General's Address bar,

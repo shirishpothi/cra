@@ -34,6 +34,7 @@ final class MainLoopObserver: @unchecked Sendable {
         /// -[NSApplication run] before the loop's first pass, where no observer sees it.
         var launching = true
         var watchdogNs: UInt64 = 0
+        var watchdogParked = false
         var stopped = false
     }
 
@@ -42,6 +43,8 @@ final class MainLoopObserver: @unchecked Sendable {
     /// the work under it.
     private let lock = os_unfair_lock_t.allocate(capacity: 1)
     private let state = UnsafeMutablePointer<Shared>.allocate(capacity: 1)
+    private let wakeCondition = NSCondition()
+    private var paused = false
     private var observers: [CFRunLoopObserver] = []
     /// Main thread only: callbacks until the next timed one.
     private var untilTimed = MainLoopObserver.timedEvery
@@ -55,15 +58,17 @@ final class MainLoopObserver: @unchecked Sendable {
     private let onSlow: (_ ms: Double, _ passStart: UInt64, _ mode: String) -> Void
     private let onHang: (_ ms: Double, _ passStart: UInt64, _ mode: String) -> Void
     private let onWatch: () -> Void
+    private let keepWatching: () -> Bool
     /// The watchdog thread's CPU clock (threadCPU); a test steps it back.
     private let cpuClock: () -> UInt64
 
     /// `onStall` runs on the main thread when a pass of `stallMs` or more ends; `onSlow` and
     /// `onHang` on the watchdog thread, once per pass that reaches `slowMs` (below `hangMs`) and
-    /// `hangMs` while it still lasts; `onWatch` there at every look (twice a second).
+    /// `hangMs` while it still lasts; `onWatch` there at every active look (twice a second).
     init(stallMs: Double, slowMs: Double, hangMs: Double, onStall: @escaping (Double, UInt64, String) -> Void,
          onSlow: @escaping (Double, UInt64, String) -> Void, onHang: @escaping (Double, UInt64, String) -> Void,
-         onWatch: @escaping () -> Void, cpuClock: @escaping () -> UInt64 = MainLoopObserver.threadCPU) {
+         onWatch: @escaping () -> Void, keepWatching: @escaping () -> Bool = { false },
+         cpuClock: @escaping () -> UInt64 = MainLoopObserver.threadCPU) {
         self.cpuClock = cpuClock
         self.stallMs = stallMs
         self.slowMs = slowMs
@@ -72,6 +77,7 @@ final class MainLoopObserver: @unchecked Sendable {
         self.onSlow = onSlow
         self.onHang = onHang
         self.onWatch = onWatch
+        self.keepWatching = keepWatching
         lock.initialize(to: os_unfair_lock())
         state.initialize(to: Shared())
     }
@@ -113,11 +119,27 @@ final class MainLoopObserver: @unchecked Sendable {
         thread.start()
     }
 
-    /// The observer goes and the watchdog ends within half a second.
+    /// Parks the 2 Hz watchdog while Cra is hidden in the background so it causes zero wakeups.
+    func setPaused(_ paused: Bool) {
+        wakeCondition.lock()
+        let changed = self.paused != paused
+        self.paused = paused
+        if !paused && changed {
+            withLock { $0.watchdogParked = false }
+            wakeCondition.broadcast()
+        }
+        wakeCondition.unlock()
+    }
+
+    /// The observer goes and the watchdog ends immediately.
     func stop() {
         for o in observers { CFRunLoopObserverInvalidate(o); CFRunLoopRemoveObserver(CFRunLoopGetMain(), o, .commonModes) }
         observers = []
-        withLock { $0.stopped = true; $0.passStart = 0 }
+        withLock { $0.stopped = true; $0.passStart = 0; $0.watchdogParked = false }
+        wakeCondition.lock()
+        paused = false
+        wakeCondition.broadcast()
+        wakeCondition.unlock()
     }
 
     /// What was measured since the last call.
@@ -141,7 +163,7 @@ final class MainLoopObserver: @unchecked Sendable {
         if timed { untilTimed = Self.timedEvery }
         let now = Perf.now()
         let raw = activity.rawValue
-        var pass = 0.0, stalled = false
+        var pass = 0.0, stalled = false, shouldWake = false
         os_unfair_lock_lock(lock)
         let s = state
         s.pointee.callbacks += 1
@@ -161,7 +183,16 @@ final class MainLoopObserver: @unchecked Sendable {
             s.pointee.passStart = asleep ? 0 : now
             if asleep { s.pointee.launching = false }
         }
+        if s.pointee.passStart != 0 && s.pointee.watchdogParked {
+            s.pointee.watchdogParked = false
+            shouldWake = true
+        }
         os_unfair_lock_unlock(lock)
+        if shouldWake {
+            wakeCondition.lock()
+            wakeCondition.signal()
+            wakeCondition.unlock()
+        }
         // Timed and multiplied out: the bookkeeping every callback does, a clock read and a lock.
         if timed {
             let cost = Perf.now() &- now
@@ -182,7 +213,34 @@ final class MainLoopObserver: @unchecked Sendable {
 
     private func watch() {
         while true {
-            usleep(500_000)
+            wakeCondition.lock()
+            while !withLock({ $0.stopped }) {
+                if paused {
+                    wakeCondition.wait()
+                    continue
+                }
+                // Park without a polling timeout while the main run loop is asleep and no sample is pending.
+                let parked = !keepWatching() && withLock { s in
+                    if s.passStart == 0 {
+                        s.watchdogParked = true
+                        return true
+                    }
+                    return false
+                }
+                if !parked { break }
+                while !paused && !withLock({ $0.stopped || !$0.watchdogParked }) {
+                    wakeCondition.wait()
+                }
+                if !paused { break }
+            }
+            if withLock({ $0.stopped }) {
+                wakeCondition.unlock()
+                return
+            }
+            _ = wakeCondition.wait(until: Date(timeIntervalSinceNow: 0.5))
+            let skip = paused
+            wakeCondition.unlock()
+            if skip { continue }
             let start = cpuClock()
             let (passStart, stopped, reported, slow, launch) = withLock {
                 ($0.passStart, $0.stopped, $0.reportedPass, $0.reportedSlow, $0.launching)

@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 
 /// Closes a page so that it may ask "Leave site?" first, as Chrome's ⌘W closes a tab (PageCloseQuestion,
 /// GitHub #944). The DevTools protocol's `Page.close` on the page's own session runs its beforeunload
@@ -17,9 +17,12 @@ final class PageCloseAsk {
     private var timer: DispatchWorkItem?
     private var handler: ((String, String) -> Void)?
     private var done: ((Outcome) -> Void)?
+    /// "Leave site?" is up.
+    private let asked: () -> Void
 
-    init(browser: CraBrowser, done: @escaping (Outcome) -> Void) {
+    init(browser: CraBrowser, asked: @escaping () -> Void = {}, done: @escaping (Outcome) -> Void) {
         self.browser = browser
+        self.asked = asked
         self.done = done
     }
 
@@ -57,7 +60,10 @@ final class PageCloseAsk {
         guard done != nil else { return }
         let was = question.state
         let effect = question.handle(event)
-        if question.state != was { CraLog.note("page close: \(was) → \(question.state)") }
+        if question.state != was {
+            CraLog.note("page close: \(was) → \(question.state)")
+            if question.state == .asking { asked() }
+        }
         switch effect {
         case .none: if question.state != was { arm() }
         case .stay: end(.stayed)

@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 import Observation
 
 /// An Easel's page (Arc's File ▸ New Easel ⌃⇧E, measured on Arc 1.172.1; docs/arc-parity.md
@@ -304,8 +304,13 @@ enum EaselFiles {
         }
         return listed.sorted { $0.edited > $1.edited }
     }
+    static func picturesFolder(_ id: UUID) -> URL {
+        AppPaths.supportDir
+            .appendingPathComponent(SettingsSync.easelsName, isDirectory: true)
+            .appendingPathComponent(id.uuidString, isDirectory: true)
+    }
     static func pictures(_ id: UUID) -> URL {
-        let u = folder.appendingPathComponent(id.uuidString, isDirectory: true)
+        let u = picturesFolder(id)
         try? FileManager.default.createDirectory(at: u, withIntermediateDirectories: true)
         return u
     }

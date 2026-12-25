@@ -41,7 +41,8 @@ public enum Scriptlets {
         "addEventListener-defuser", "no-window-open-if", "noeval-if", "no-fetch-if", "no-xhr-if",
         "remove-attr", "remove-class", "set-attr",
         "replace-node-text", "trusted-replace-node-text", "remove-node-text",
-        "set-cookie", "set-local-storage-item", "set-session-storage-item", "nowebrtc",
+        "trusted-prevent-dom-bypass",
+        "set-cookie", "set-local-storage-item", "set-session-storage-item", "nowebrtc", "xml-prune",
     ]
 
     /// The arguments a scriptlet can't do without (what to set, prune or look for): a call with fewer does nothing,
@@ -54,7 +55,8 @@ public enum Scriptlets {
         "trusted-edit-inbound-object": 3, "edit-outbound-object": 2, "trusted-edit-outbound-object": 2,
         "trusted-replace-fetch-response": 1, "trusted-replace-xhr-response": 1, "remove-attr": 1, "remove-class": 1,
         "set-attr": 2, "replace-node-text": 2, "trusted-replace-node-text": 2, "remove-node-text": 2, "set-cookie": 2,
-        "set-local-storage-item": 2, "set-session-storage-item": 2,
+        "set-local-storage-item": 2, "set-session-storage-item": 2, "xml-prune": 1,
+        "trusted-prevent-dom-bypass": 1,
     ]
 
     /// Lists whose `trusted-` scriptlets run: uBlock Origin's own (as uBlock Origin trusts only its own), and the
@@ -327,6 +329,36 @@ public struct ScriptletTable: Equatable, Sendable {
         }
         for host in exceptions.keys.sorted() { x += host + "\t" + encode(exceptions[host] ?? []) + "\n" }
         return encode(["h": h, "r": r, "x": x, "e": e, "p": paused] as [String: Any])
+    }
+
+    /// Small JS host check when `tableJSON` targets at most 24 host keys and has no global `""` rule, so
+    /// non-matching frames skip running the scriptlets runtime (and JavaScriptCore skips compiling it).
+    /// Returns `"false"` for a table with no host lines, and `nil` when no gate applies or `gate` is empty.
+    public static func hostGateExpression(for tableJSON: String, gate: String) -> String? {
+        let fn = gate.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !fn.isEmpty,
+              let data = tableJSON.data(using: .utf8),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let h = obj["h"] as? String else { return nil }
+        var exact: [String] = []
+        var wildcard: [String] = []
+        for rawLine in h.split(separator: "\n", omittingEmptySubsequences: true) {
+            guard let tab = rawLine.firstIndex(of: "\t") else { continue }
+            let key = String(rawLine[..<tab])
+            if key.isEmpty { return nil }
+            if key.hasSuffix(".*") {
+                wildcard.append(String(key.dropLast(2)))
+            } else {
+                exact.append(key)
+            }
+            if exact.count + wildcard.count > 24 { return nil }
+        }
+        guard !exact.isEmpty || !wildcard.isEmpty else { return "false" }
+        guard let exData = try? JSONSerialization.data(withJSONObject: exact),
+              let wcData = try? JSONSerialization.data(withJSONObject: wildcard),
+              let exJS = String(data: exData, encoding: .utf8),
+              let wcJS = String(data: wcData, encoding: .utf8) else { return nil }
+        return fn + "(" + exJS + "," + wcJS + ")"
     }
 
     public var isEmpty: Bool { calls.isEmpty }

@@ -65,7 +65,7 @@ enum ChromiumImporter {
             space.historyFolder = p.id
             var skipped: [ImportSkip] = []
             let bm = bookmarks(profile: p.dir, skip: { skipped.append($0) })
-            space.pinned = bm.bar + (bm.other.isEmpty ? [] : [ImportedItem(customTitle: "Other Bookmarks", pageTitle: "Other Bookmarks", url: nil, isFolder: true, children: bm.other)])
+            space.pinned = bm.bar + (bm.other.isEmpty ? [] : [ImportedItem(customTitle: L10n.tr("Other Bookmarks"), pageTitle: L10n.tr("Other Bookmarks"), url: nil, isFolder: true, children: bm.other)])
             space.today = openTabs(profile: p.dir, skip: { skipped.append($0) })
             space.skipped = skipped
             if !space.pinned.isEmpty || !space.today.isEmpty { plan.spaces.append(space) } else { plan.skipped += skipped }
@@ -219,17 +219,27 @@ enum ChromiumImporter {
         return Array(visits.values.sorted { $0.visits > $1.visits }.prefix(limit))
     }
 
-    /// The addresses typed in a profile, most typed first, from its History (#809); none when it has
-    /// no History or the History can't be read.
-    static func typedHistory(profile dir: URL) -> [ImportedTypedHistory.Row] {
+    /// The addresses typed in a profile, most typed first (#809), and the pages visited in it, visited last first
+    /// (#1761), from one copy of its History; none when it has no History or the History can't be read.
+    static func history(profile dir: URL) -> (typed: [ImportedTypedHistory.Row], visited: [ImportedTypedHistory.Row]) {
         guard let db = SQLiteSnapshot(copying: dir.appendingPathComponent("History")),
-              db.columns(of: "urls").isSuperset(of: ["url", "title", "typed_count", "visit_count", "last_visit_time", "hidden"]) else { return [] }
-        return db.rows(ImportedTypedHistory.query).compactMap { r in
-            guard let url = r["url"] as? String, let typed = r["typed_count"] as? Int64 else { return nil }
-            return ImportedTypedHistory.Row(url: url, title: r["title"] as? String ?? "", typedCount: Int(typed),
-                                            visitCount: Int(r["visit_count"] as? Int64 ?? 0),
-                                            lastVisit: ImportedTypedHistory.chromiumDate(r["last_visit_time"] as? Int64 ?? 0))
+              db.columns(of: "urls").isSuperset(of: ["url", "title", "typed_count", "visit_count", "last_visit_time", "hidden"]) else { return ([], []) }
+        func rows(_ query: String) -> [ImportedTypedHistory.Row] {
+            db.rows(query).compactMap { r in
+                guard let url = r["url"] as? String, let typed = r["typed_count"] as? Int64 else { return nil }
+                return ImportedTypedHistory.Row(url: url, title: r["title"] as? String ?? "", typedCount: Int(typed),
+                                                visitCount: Int(r["visit_count"] as? Int64 ?? 0),
+                                                lastVisit: ImportedTypedHistory.chromiumDate(r["last_visit_time"] as? Int64 ?? 0))
+            }
         }
+        return (rows(ImportedTypedHistory.query), rows(ImportedVisitHistory.query))
+    }
+
+    /// Every page visited in a profile, from a copy of its History, into `file` (WholeHistoryImport, #1726).
+    static func copyWholeHistory(profile dir: URL, to file: URL) -> Bool {
+        guard let db = SQLiteSnapshot(copying: dir.appendingPathComponent("History")),
+              db.columns(of: "urls").isSuperset(of: ["url", "title", "typed_count", "visit_count", "last_visit_time", "hidden"]) else { return false }
+        return db.copy(into: file, WholeHistoryImport.copyChromium(into:))
     }
 
     /// The largest cached icon for each host, from the profiles' Favicons databases.
@@ -306,15 +316,15 @@ enum ChromiumImporter {
         }
     }
 
-    private static func readLogins(_ db: SQLiteSnapshot, key: Data) -> [ImportedLogin] {
-        db.rows("SELECT origin_url, action_url, username_element, username_value, password_element, password_value, signon_realm, date_created FROM logins WHERE blacklisted_by_user = 0").compactMap { r in
+    static func readLogins(_ db: SQLiteSnapshot, key: Data) -> [ImportedLogin] {
+        db.rows("SELECT origin_url, action_url, username_element, username_value, password_element, password_value, signon_realm, scheme, date_created FROM logins WHERE blacklisted_by_user = 0").compactMap { r in
             guard let blob = r["password_value"] as? Data, let plain = ChromiumCrypto.decrypt(blob, key: key),
                   let password = String(data: plain, encoding: .utf8), !password.isEmpty,
                   let realm = r["signon_realm"] as? String, let origin = r["origin_url"] as? String else { return nil }
             return ImportedLogin(originURL: origin, actionURL: r["action_url"] as? String ?? "",
                                  usernameElement: r["username_element"] as? String ?? "", username: r["username_value"] as? String ?? "",
                                  passwordElement: r["password_element"] as? String ?? "", password: password, signonRealm: realm,
-                                 created: r["date_created"] as? Int64 ?? ChromiumTime.now)
+                                 scheme: r["scheme"] as? Int64, created: r["date_created"] as? Int64 ?? ChromiumTime.now)
         }
     }
 }

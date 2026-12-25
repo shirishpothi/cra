@@ -88,7 +88,7 @@ enum FirefoxImporter {
         }
         func items(_ guid: String) -> [ImportedItem] { idByGUID[guid].map { (children[$0] ?? []).compactMap(convert) } ?? [] }
         var out = items("toolbar_____")
-        for (guid, name) in [("menu________", "Bookmarks Menu"), ("unfiled_____", "Other Bookmarks")] {
+        for (guid, name) in [("menu________", L10n.tr("Bookmarks Menu")), ("unfiled_____", L10n.tr("Other Bookmarks"))] {
             let kids = items(guid)
             if !kids.isEmpty { out.append(ImportedItem(customTitle: name, pageTitle: name, url: nil, isFolder: true, children: kids)) }
         }
@@ -157,14 +157,24 @@ enum FirefoxImporter {
         return best.compactMapValues { images[$0.icon] }
     }
 
-    /// The addresses typed in the default profile's address bar, most typed first (#1341); none when it has
-    /// no places.sqlite or one Cra can't read.
-    static func typedHistory(root: URL) -> [ImportedTypedHistory.Row] {
+    /// The addresses typed in the default profile's address bar, most typed first (#1341), and the pages visited in
+    /// it, visited last first (#1761); none when it has no places.sqlite or one Cra can't read.
+    static func history(root: URL) -> (typed: [ImportedTypedHistory.Row], visited: [ImportedTypedHistory.Row]) {
         guard let profile = defaultProfile(root: root),
               let db = SQLiteSnapshot(copying: profile.appendingPathComponent("places.sqlite")),
               db.columns(of: "moz_places").isSuperset(of: ["id", "url", "title", "visit_count", "hidden", "typed", "last_visit_date"]),
-              db.columns(of: "moz_historyvisits").isSuperset(of: ["place_id", "visit_type"]) else { return [] }
-        return db.rows(ImportedTypedHistory.firefoxQuery).compactMap(ImportedTypedHistory.firefoxRow)
+              db.columns(of: "moz_historyvisits").isSuperset(of: ["place_id", "visit_type"]) else { return ([], []) }
+        return (db.rows(ImportedTypedHistory.firefoxQuery).compactMap(ImportedTypedHistory.firefoxRow),
+                db.rows(ImportedVisitHistory.firefoxQuery).compactMap(ImportedTypedHistory.firefoxRow))
+    }
+
+    /// Every page visited in the default profile, from a copy of its places.sqlite, into `file` (WholeHistoryImport, #1726).
+    static func copyWholeHistory(root: URL, to file: URL) -> Bool {
+        guard let profile = defaultProfile(root: root),
+              let db = SQLiteSnapshot(copying: profile.appendingPathComponent("places.sqlite")),
+              db.columns(of: "moz_places").isSuperset(of: ["id", "url", "title", "visit_count", "hidden", "last_visit_date"]),
+              db.columns(of: "moz_historyvisits").isSuperset(of: ["place_id", "visit_type"]) else { return false }
+        return db.copy(into: file, WholeHistoryImport.copyFirefox(into:))
     }
 
     static func topSites(root: URL, limit: Int) -> [TopSite] {
@@ -179,7 +189,7 @@ enum FirefoxImporter {
     }
 }
 
-/// Exported password files: Firefox (url, username, password, …) and Safari
+/// Exported password files: Firefox (url, username, password, httpRealm, …) and Safari
 /// (Title, URL, Username, Password, Notes, OTPAuth). Columns are found by name.
 enum PasswordCSV {
     static func logins(in text: String) -> [ImportedLogin] {
@@ -189,9 +199,12 @@ enum PasswordCSV {
         guard let urlCol = header.firstIndex(where: { $0 == "url" || $0 == "origin" }),
               let userCol = header.firstIndex(where: { $0 == "username" || $0 == "login" }),
               let passCol = header.firstIndex(of: "password") else { return [] }
+        // Firefox's: filled for a password that belongs to the browser's own sign-in box (#2492).
+        let realmCol = header.firstIndex(of: "httprealm")
         return rows.compactMap { r in
             guard r.count > max(urlCol, userCol, passCol) else { return nil }
-            return ImportedLogin(url: r[urlCol], username: r[userCol], password: r[passCol])
+            let realm = realmCol.flatMap { $0 < r.count ? r[$0] : nil } ?? ""
+            return ImportedLogin(url: r[urlCol], username: r[userCol], password: r[passCol], httpRealm: realm)
         }
     }
 

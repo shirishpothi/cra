@@ -113,6 +113,16 @@ final class PageSplitDrop: PageDropTarget {
         current = nil
         owner.shell.setDropPreview(nil, animated: false)
         owner.shell.dropReplaceID = nil
+        // A tab of another space, on another profile, loads its page anew here: asked first, as a move to a space is.
+        let space = owner.store.focusedSpaceID(window: owner.windowID)
+        if case .tab(let id) = payload, owner.store.profileMove([id], toSpace: space) != nil {
+            ProfileMoveDialog.ask([id], toSpace: space, in: owner.store, over: owner.window) { [weak owner] in
+                guard let owner else { return }
+                _ = Self.drop(payload, at: target, panes: layout.ids, splitOrientation: orientation, store: owner.store, window: owner.windowID)
+                owner.refresh()
+            }
+            return true
+        }
         guard Self.drop(payload, at: target, panes: layout.ids, splitOrientation: orientation, store: owner.store, window: owner.windowID) != nil else { return false }
         owner.refresh()
         return true
@@ -207,7 +217,7 @@ final class PageSplitDrop: PageDropTarget {
     @discardableResult
     static func openInNewTab(_ link: SidebarLinkDrop.Tab, store: SidebarStore, window: UUID?) -> SidebarItem {
         CraLog.note("splitDrop: new tab for a link on a window with no page")
-        return store.createTab(url: link.url, title: link.title, select: true, window: window)
+        return store.createTab(url: link.url, title: link.title, select: true, window: window, fresh: true)
     }
 
     /// The region for a new pane, or the ring on the pane a drop would replace.
@@ -244,7 +254,7 @@ final class PageSplitDrop: PageDropTarget {
     /// to `text`) let go at a point of the panes, `x` and `y` as fractions from their top left.
     /// It goes through the live proposal, the drop region's layout and the drop itself, and logs
     /// each: the proposal, the region's share and side, then the split the window shows.
-    func test(_ text: String, link: Bool, name: String?, x: Double, y: Double) {
+    func test(_ text: String, link: Bool, name: String?, x: Double, y: Double, hover: Bool = false) {
         guard let owner, let shell = owner.shell else { return }
         let store = owner.store
         let payload: Payload
@@ -283,6 +293,21 @@ final class PageSplitDrop: PageDropTarget {
                                                                     lines: shell.shownStackLines)
         guard let proposal else { CraLog.note("dropSplit: none"); return }
         if let label = Self.label(proposal, store: store, shell: shell) { CraLog.note("dropSplit: label \(label)") }
+        if hover {
+            // As a drag over the page shows it, through the live path: the room slides open, and slides shut as the
+            // drag leaves. Halfway (0.1 s) the room is part open, as in Arc's recording (#1828).
+            show(proposal)
+            CraLog.note(String(format: "dropSplit: hover open slid=%.2f", shell.lastDropSlotMotion))
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+                let model = shell.dropRegion.frame.width, shown = shell.dropRegion.layer?.presentation()?.bounds.width ?? model
+                CraLog.note(String(format: "dropSplit: hover halfway %.2f", model > 0 ? shown / model : 1))
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                self?.clear(nil)
+                CraLog.note(String(format: "dropSplit: hover closed slid=%.2f", shell.lastDropSlotMotion))
+            }
+            return
+        }
         shell.dropRegion.label = Self.label(proposal, store: store, shell: shell)
         switch proposal {
         case .insert(let insert):

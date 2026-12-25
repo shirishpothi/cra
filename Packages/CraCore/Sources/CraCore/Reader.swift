@@ -51,17 +51,21 @@ public struct ReaderArticle: Equatable, Sendable {
 
     /// Finds the element holding the most paragraph text: the article, main or post body when there is
     /// one, else the div or section with the most paragraphs of its own. Leaves `best` and `bestScore`.
+    /// Reads `textContent` after `checkVisibility` so probing avoids a full layout pass while skipping hidden blocks (including `display:none`, which `innerText` still counts).
     private static let findArticle = """
-      const paragraphs = el => [...el.querySelectorAll('p')].reduce((n, p) => n + Math.min(p.innerText.length, 600), 0);
+      const textLen = p => (p.checkVisibility && !p.checkVisibility({ visibilityProperty: true })) ? 0 : (p.querySelector('script, style, noscript') ? p.innerText.length : (p.textContent || '').trim().length);
+      const paragraphs = el => [...el.querySelectorAll('p')].reduce((n, p) => n + Math.min(textLen(p), 600), 0);
       let best = null, bestScore = 0;
-      for (const el of document.querySelectorAll('article, main, [role=main], [itemprop=articleBody], .post-content, .article-body, .entry-content, #content')) {
-        const score = paragraphs(el);
-        if (score > bestScore) { best = el; bestScore = score; }
-      }
-      if (!best || bestScore < 400) {
-        for (const el of document.querySelectorAll('div, section')) {
-          const own = [...el.children].filter(c => c.tagName === 'P').reduce((n, p) => n + p.innerText.length, 0);
-          if (own > bestScore) { best = el; bestScore = own; }
+      if (document.getElementsByTagName('p').length) {
+        for (const el of document.querySelectorAll('article, main, [role=main], [itemprop=articleBody], .post-content, .article-body, .entry-content, #content')) {
+          const score = paragraphs(el);
+          if (score > bestScore) { best = el; bestScore = score; }
+        }
+        if (!best || bestScore < 400) {
+          for (const el of document.querySelectorAll('div, section')) {
+            const own = [...el.children].filter(c => c.tagName === 'P').reduce((n, p) => n + textLen(p), 0);
+            if (own > bestScore) { best = el; bestScore = own; }
+          }
         }
       }
     """
@@ -138,7 +142,7 @@ public struct ReaderArticle: Equatable, Sendable {
         <style>
         :root { color-scheme: light dark; }
         body { margin: 0; padding: \(top)px 22px 120px; font-size: var(--size); line-height: 1.62; font-family: var(--font); color: var(--ink); background: var(--ground); -webkit-text-size-adjust: 100%; }
-        main { max-width: var(--width); margin: 0 auto; overflow-wrap: anywhere; }
+        main { max-width: var(--width); margin: 0 auto; overflow-wrap: break-word; }
         h1.title { font-size: clamp(1.45em, 5vw, 1.9em); text-wrap: balance; letter-spacing: -0.025em; font-weight: 700; line-height: 1.2; margin: 0 0 10px; }
         .meta { font: 0.78em/1.45 -apple-system, system-ui, sans-serif; color: color-mix(in srgb, var(--dim), var(--ink) 35%); margin: 0 0 26px; }
         h1, h2, h3, h4 { line-height: 1.25; margin: 1.5em 0 0.5em; }
@@ -193,14 +197,20 @@ public struct ReaderSettings: Equatable, Sendable {
         /// The system's sans serif (SF Pro).
         case sans
 
-        public var title: String { self == .serif ? "Serif" : "Sans Serif" }
+        public var title: String { self == .serif ? L10n.tr("Serif") : L10n.tr("Sans Serif") }
         var css: String { self == .serif ? "ui-serif, \"New York\", Georgia, serif" : "-apple-system, system-ui, \"Helvetica Neue\", sans-serif" }
     }
 
     public enum Width: String, Codable, Sendable, CaseIterable {
         case narrow, medium, wide
 
-        public var title: String { rawValue.capitalized }
+        public var title: String {
+            switch self {
+            case .narrow: L10n.tr("Narrow")
+            case .medium: L10n.tr("Medium")
+            case .wide: L10n.tr("Wide")
+            }
+        }
         /// The column's widest, in CSS pixels; the iPhone's Reader is `medium`'s 680.
         public var points: Int {
             switch self {
@@ -216,7 +226,14 @@ public struct ReaderSettings: Equatable, Sendable {
         case automatic
         case light, sepia, dark
 
-        public var title: String { rawValue.capitalized }
+        public var title: String {
+            switch self {
+            case .automatic: L10n.tr("Automatic")
+            case .light: L10n.tr("Light")
+            case .sepia: L10n.tr("Sepia")
+            case .dark: L10n.tr("Dark")
+            }
+        }
     }
 
     /// The colours of one theme, as CSS colours.

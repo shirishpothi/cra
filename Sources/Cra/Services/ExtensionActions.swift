@@ -1,5 +1,5 @@
 import AppKit
-import CraCEF
+import CraEngine
 
 /// Runs an extension's toolbar action on a page the way a click on its Chrome
 /// toolbar button does: `Extensions.triggerAction` over the browser-level DevTools
@@ -19,11 +19,11 @@ final class ExtensionActions {
     /// Tab session → callback with the page target that auto-attaches under it.
     private var childWaiters: [String: (String?) -> Void] = [:]
 
-    var isAvailable: Bool { CraCEFRuntime.hasBrowserDevTools() }
+    var isAvailable: Bool { CraEngineRuntime.hasBrowserDevTools() }
 
     private init() {
         // The pipe delivers on the main queue.
-        CraCEFRuntime.setBrowserDevToolsEventHandler { [weak self] method, params, sessionID in
+        CraEngineRuntime.setBrowserDevToolsEventHandler { [weak self] method, params, sessionID in
             MainActor.assumeIsolated { self?.handleEvent(method, params: params, sessionID: sessionID) }
         }
     }
@@ -56,8 +56,9 @@ final class ExtensionActions {
     /// `profile`: the profile folder the page loads in, kept with the popup (ExtensionPopupToggle, #1430).
     @discardableResult
     /// `edge`: which corner of the popup's frame `anchor` holds; its top left at the window's corner when no button ran it (#1703).
+    /// `style`: how this popup shows; nil = as the setting says (#2434).
     func run(_ extensionID: String, on browser: CraBrowser, anchor: NSPoint, edge: ExtensionPopupCorner.Edge = .topRight,
-             inDefaultProfile: Bool, profile: String? = nil) async -> Bool {
+             style: ExtensionPopupStyle? = nil, inDefaultProfile: Bool, profile: String? = nil) async -> Bool {
         guard isAvailable else { return false }
         var triggered = false
         HitchMonitor.mark("extension request \(extensionID)")
@@ -78,13 +79,13 @@ final class ExtensionActions {
             HitchMonitor.mark("extension trigger \(extensionID)")
             _ = try await call("Extensions.triggerAction", ["id": extensionID, "targetId": tab])
             HitchMonitor.mark("extension trigger-replied \(extensionID)")
-            placePopup(appearingAfter: before, anchor: anchor, edge: edge, sourceHost: browser.hostWindow, own: true,
+            placePopup(appearingAfter: before, anchor: anchor, edge: edge, style: style, sourceHost: browser.hostWindow, own: true,
                        extensionID: extensionID, profile: profile)
             return true
         } catch {
             placingOwnPopup = false
             NSLog("Cra: extension action %@ failed: %@", extensionID, String(describing: error))
-            // Off (CEF's TriggerAction patch says so too): nothing to fall back to.
+            // Off (Chromium's triggerAction says so too, below): nothing to fall back to.
             if case Failure.turnedOff = error { ExtensionStore.shared.reload(); return true }
             if case let Failure.protocolError(message) = error, message.contains("No enabled extension") {
                 ExtensionStore.shared.reload()
@@ -117,7 +118,7 @@ final class ExtensionActions {
     /// `own` says it is `run`'s, not `sourceHost`: on the Chromium engine a page has no Chrome window of its own, so
     /// `sourceHost` is nil there, and a popup from its button whose page loaded longer than 3 s was left unframed.
     private func placePopup(appearingAfter before: WindowSnapshot, anchor: NSPoint, edge: ExtensionPopupCorner.Edge = .topRight,
-                            sourceHost: NSWindow? = nil,
+                            style: ExtensionPopupStyle? = nil, sourceHost: NSWindow? = nil,
                             own: Bool = false, target: String? = nil, extensionID: String? = nil, profile: String? = nil,
                             startedAt: Date = Date(),
                             shownAt: Date? = nil) {
@@ -131,9 +132,10 @@ final class ExtensionActions {
         let popup = NSApp.windows.first(where: { candidate in
             guard !before.visible.contains(ObjectIdentifier(candidate)),
                   let owner = sourceHost?.parent ?? candidate.parent?.parent,
-                  ExtensionPopupPlacement.window(owner.frame, holds: anchor) else { return false }
+                  // A Peek's page: its card, or the browser window it floats over, where its pins are (#1975).
+                  ExtensionPopupPlacement.windows(sequence(first: owner, next: \.parent).map(\.frame), hold: anchor) else { return false }
             return ExtensionPopupCandidate.matches(candidate, owner: owner, sourceHost: sourceHost,
-                                                   isPageHost: CraCEFRuntime.isPageWindow)
+                                                   isPageHost: CraEngineRuntime.isPageWindow)
         })
         // Hidden windows that showed up as something else (a tooltip) are not kept hidden.
         for w in hiddenBubbles.allObjects where w.isVisible && w !== popup {
@@ -153,7 +155,7 @@ final class ExtensionActions {
                 CraLog.note("extension popup shown")
                 placingOwnPopup = false
                 if let page = target ?? ownPopupTarget { popupPageTargets.remove(page) }
-                Perf.time(.extensionPopup) { ExtensionPopupWindow.present(popup, anchor: anchor, edge: edge, extensionID: extensionID, profile: profile) }
+                Perf.time(.extensionPopup) { ExtensionPopupWindow.present(popup, anchor: anchor, edge: edge, style: style, extensionID: extensionID, profile: profile) }
                 revealHiddenBubbles()
                 return
             }
@@ -171,7 +173,7 @@ final class ExtensionActions {
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.008) { [weak self] in
             MainActor.assumeIsolated {
-                self?.placePopup(appearingAfter: before, anchor: anchor, edge: edge, sourceHost: sourceHost, own: own, target: target,
+                self?.placePopup(appearingAfter: before, anchor: anchor, edge: edge, style: style, sourceHost: sourceHost, own: own, target: target,
                                  extensionID: extensionID,
                                  profile: profile, startedAt: startedAt, shownAt: shownAt)
             }
@@ -235,7 +237,6 @@ final class ExtensionActions {
         if method == "Target.targetDestroyed" {
             if let object = try? JSONSerialization.jsonObject(with: Data(params.utf8)) as? [String: Any],
                let id = object["targetId"] as? String {
-                videoFrames[id] = nil
                 popupPageTargets.remove(id)
             }
             return
@@ -262,12 +263,7 @@ final class ExtensionActions {
     private func popupPageCreated(_ params: String) {
         guard let p = try? JSONSerialization.jsonObject(with: Data(params.utf8)) as? [String: Any],
               let info = p["targetInfo"] as? [String: Any], let target = info["targetId"] as? String else { return }
-        if info["type"] as? String == "iframe", let parent = info["parentId"] as? String {
-            if videoFrames[target] == nil {
-                videoFrames[target] = (parent, false)
-                installVideoFrameObservers(under: tabsByPageTarget.keys)
-                if videoFrames[target]?.observing == false { resolvePageTargets() }
-            }
+        if info["type"] as? String == "iframe" {
             return
         }
         let address = info["url"] as? String ?? ""
@@ -311,16 +307,14 @@ final class ExtensionActions {
     private var liveTabs: () -> [(tab: UUID, browser: CraBrowser)] = { [] }
     private var watchingActions = false
     /// Page target → Cra tab: Chromium names the tab an action change is for by its page.
-    private var tabsByPageTarget: [String: UUID] = [:] {
-        didSet { installVideoFrameObservers(under: tabsByPageTarget.keys) }
-    }
+    private var tabsByPageTarget: [String: UUID] = [:]
     /// Page targets that were no Cra page when last looked up (Chrome's own pages).
     private var foreignPageTargets: Set<String> = []
     private var updatesAwaitingTabs: [ExtensionActionUpdate] = []
     private var sidePanelRequestsAwaitingTabs: [ExtensionSidePanelRequest] = []
     private var resolvingPageTargets = false
 
-    /// Turns on Chromium's Extensions.actionUpdated (Cra's CEF patch): extensions' own icons
+    /// Turns on Chromium's Extensions.actionUpdated (extensions-action-updates.patch): extensions' own icons
     /// (chrome.action.setIcon), titles and badges, for every tab or for one, reach ExtensionStore.
     /// Chromium first reports what each extension has set so far.
     func watchActions(liveTabs: @escaping () -> [(tab: UUID, browser: CraBrowser)]) {
@@ -343,7 +337,7 @@ final class ExtensionActions {
 
     /// Gets each side panel request with the Cra tab it is for (nil: no Cra tab, e.g. the panel
     /// page itself or a Little Window). Chromium sends them while action updates are on
-    /// (scripts/cef-patches/extension-side-panels.patch).
+    /// (engine/chromium/patches/extension-side-panels.patch).
     var sidePanelHandler: ((ExtensionSidePanelRequest, UUID?) -> Void)?
 
     private func sidePanelRequested(_ params: String) {
@@ -382,52 +376,6 @@ final class ExtensionActions {
         }
     }
 
-    /// A cross-site Chromium iframe is a separate target. Its parent's document-start scripts do
-    /// not run there. Install the same small observer only under a page that belongs to a Cra tab.
-    private var videoFrames: [String: (parent: String, observing: Bool)] = [:]
-
-    /// An iframe discovered in a Little Window can already be playing when its page becomes a tab.
-    func watchVideoFrames(in browser: CraBrowser) {
-        guard videoFrames.values.contains(where: { !$0.observing }), !(browser is NativePage),
-              PageEngines.engine(of: browser) == .chromium else { return }
-        Task {
-            guard let target = await pageTargetID(for: browser), liveTabs().contains(where: { $0.browser === browser }) else { return }
-            installVideoFrameObservers(under: [target])
-        }
-    }
-
-    private func pageTargetID(for browser: CraBrowser) async -> String? {
-        let info = try? await pageCall(browser, "Target.getTargetInfo")
-        return (info?["targetInfo"] as? [String: Any])?["targetId"] as? String
-    }
-
-    private func installVideoFrameObservers(under pages: some Collection<String>) {
-        for (id, frame) in videoFrames where !frame.observing {
-            var root = frame.parent
-            while let enclosing = videoFrames[root] { root = enclosing.parent }
-            guard pages.contains(root) else { continue }
-            videoFrames[id]?.observing = true
-            Task {
-                var session: String?
-                do {
-                    let attached = try await call("Target.attachToTarget", ["targetId": id, "flatten": true])
-                    guard let attachedID = attached["sessionId"] as? String else { return }
-                    session = attachedID
-                    _ = try await call("Page.enable", session: attachedID)
-                    _ = try await call("Page.addScriptToEvaluateOnNewDocument",
-                                       ["source": PageScript.videoShadowRoots, "runImmediately": true], session: attachedID)
-                    _ = try await call("Page.addScriptToEvaluateOnNewDocument",
-                                       ["source": PageScript.videoPlayback, "worldName": PageScript.world,
-                                        "runImmediately": true], session: attachedID)
-                    // The registration belongs to this session. Chromium drops both with the frame.
-                } catch {
-                    if let session { _ = try? await call("Target.detachFromTarget", ["sessionId": session]) }
-                    videoFrames[id] = nil
-                }
-            }
-        }
-    }
-
     // MARK: Protocol calls
 
     // Chromium can leave a request unanswered (its target went away meanwhile). Without a
@@ -439,11 +387,11 @@ final class ExtensionActions {
                 // An attach that answers after its caller gave up still leaves a session open.
                 if method == "Target.attachToTarget", case let .success(object) = result,
                    let session = object["sessionId"] as? String {
-                    CraCEFRuntime.sendBrowserDevToolsMethod("Target.detachFromTarget", params: #"{"sessionId":"\#(session)"}"#,
+                    CraEngineRuntime.sendBrowserDevToolsMethod("Target.detachFromTarget", params: #"{"sessionId":"\#(session)"}"#,
                                                             sessionID: nil) { _, _ in }
                 }
             }) { cont.resume(with: $0) }
-            CraCEFRuntime.sendBrowserDevToolsMethod(method, params: json, sessionID: session) { result, error in
+            CraEngineRuntime.sendBrowserDevToolsMethod(method, params: json, sessionID: session) { result, error in
                 MainActor.assumeIsolated { reply.resolve(Self.result(result, error: error, method: method)) }
             }
         }

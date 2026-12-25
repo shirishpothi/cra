@@ -22,25 +22,28 @@ enum LiveFolderProviderTests {
         try azureDevOps(azure, executable: executable)
         let rss = try LiveFolderPluginPackage(directory: URL(fileURLWithPath: "resources/live-folder-plugins/rss"))
         try rssFeed(rss, executable: executable)
-        print("Bundled providers: GitHub, GitLab, Azure DevOps and RSS cases passed")
+        let documents = try LiveFolderPluginPackage(directory: URL(fileURLWithPath: "resources/live-folder-plugins/documents"))
+        try documentsFolder(documents, executable: executable)
+        try documentsNotion(documents, executable: executable)
+        print("Bundled providers: GitHub, GitLab, Azure DevOps, RSS and Documents cases passed")
     }
 
     // MARK: Helpers
 
-    private static func invoke(_ package: LiveFolderPluginPackage, _ method: String, input: [String: Any], origins: [String],
+    private static func invoke(_ package: LiveFolderPluginPackage, _ method: String, input: [String: Any], origins: [String], posts: [String] = [],
                                executable: URL, respond: @escaping Respond = { _ in fatalError("Unexpected session request") }) throws -> Data {
         try LiveFolderPluginProcess.invoke(executable: executable, script: package.script, method: method,
-            input: JSONSerialization.data(withJSONObject: input), origins: origins.map { try LiveFolderSessionOrigin($0) },
+            input: JSONSerialization.data(withJSONObject: input), origins: origins.map { try LiveFolderSessionOrigin($0) }, posts: posts,
             fetch: { respond($0) })
     }
 
     /// A refresh's snapshot, or the error code it threw and the state it kept.
-    private static func refresh(_ package: LiveFolderPluginPackage, executable: URL, origins: [String], filters: [String],
+    private static func refresh(_ package: LiveFolderPluginPackage, executable: URL, origins: [String], posts: [String] = [], filters: [String],
                                 settings: [String: String] = [:], state: [String: String] = [:], groups: [String] = [],
                                 respond: @escaping Respond) throws -> Result<LiveFolderPluginSnapshot, Failure> {
         do {
             let data = try invoke(package, "refresh", input: ["settings": settings, "filters": filters, "state": state,
-                                                             "groups": groups], origins: origins, executable: executable, respond: respond)
+                                                             "groups": groups], origins: origins, posts: posts, executable: executable, respond: respond)
             let decoder = JSONDecoder()
             decoder.dateDecodingStrategy = .secondsSince1970
             let snapshot = try decoder.decode(LiveFolderPluginSnapshot.self, from: data)
@@ -475,6 +478,199 @@ enum LiveFolderProviderTests {
             LiveFolderPluginResponse(status: 200, url: request.url, body: answer)
         }.get()
         check(on.warning != nil && on.actions.count == 2, "any other value leaves SSO required")
+    }
+
+    // MARK: Documents
+
+    /// Drive's Recent page as Google serves it: the rows are JSON inside a single-quoted JavaScript string whose
+    /// brackets, quotes and slashes are escaped (\x5b, \x22, \/), while other text stays as it is.
+    private static func driveRecentPage(_ rows: [[Any]]) -> String {
+        let json = String(data: try! JSONSerialization.data(withJSONObject: [rows, NSNull(), NSNull(), "token", [1]]), encoding: .utf8)!
+        var literal = ""
+        for ch in json {
+            switch ch {
+            case "\\": literal += "\\\\"
+            case "\"": literal += "\\x22"
+            case "'": literal += "\\x27"
+            case "[": literal += "\\x5b"
+            case "]": literal += "\\x5d"
+            case "/": literal += "\\/"
+            case "\n": literal += "\\n"
+            default: literal.append(ch)
+            }
+        }
+        return "<!doctype html><script nonce=\"x\">window['_DRIVE_ivd'] = '\(literal)';</script>"
+    }
+
+    /// One of Drive's rows: 0 ID, 2 title, 3 MIME type, 12 last opened by you (ms), 114 the editor's address.
+    private static func driveRow(_ id: String, _ title: String, _ mime: String, opened: Double?, address: String? = nil) -> [Any] {
+        var row = [Any](repeating: NSNull(), count: 120)
+        row[0] = id; row[2] = title; row[3] = mime; row[4] = 0
+        if let opened { row[12] = opened }
+        if let address { row[114] = address }
+        return row
+    }
+
+    // promise: #1918
+    private static func documentsFolder(_ documents: LiveFolderPluginPackage, executable: URL) throws {
+        let origins = ["https://drive.google.com"]
+        let doc = "application/vnd.google-apps.document", sheet = "application/vnd.google-apps.spreadsheet"
+        let slides = "application/vnd.google-apps.presentation"
+        let docID = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd", sheetID = "1SheetSheetSheetSheetSheetSheetSheet-_0123"
+        let slidesID = "1SlidesSlidesSlidesSlidesSlidesSlides_0001", pdfID = "1PdfPdfPdfPdfPdfPdfPdfPdfPdfPdfPdf000001"
+        let rows: [[Any]] = [
+            driveRow(sheetID, "Budget \"2027\" ∕ Q1", sheet, opened: 1_797_000_000_000,
+                     address: "https://docs.google.com/spreadsheets/d/\(sheetID)/edit?usp=drivesdk"),
+            driveRow(pdfID, "Scan.pdf", "application/pdf", opened: 1_798_000_000_000),
+            driveRow(docID, "Roadmap\\notes 計畫 'draft'", doc, opened: 1_796_000_000_000),
+            driveRow(slidesID, "   ", slides, opened: 1_799_000_000_000,
+                     address: "https://evil.example/presentation/d/\(slidesID)/edit"),
+            driveRow(docID, "Roadmap again", doc, opened: 1_795_000_000_000)
+        ]
+        var asked: [LiveFolderPluginRequest] = []
+        let page = driveRecentPage(rows)
+        func refresh(_ filters: [String] = ["docs", "sheets", "slides"], respond: @escaping Respond) throws -> Result<LiveFolderPluginSnapshot, Failure> {
+            try Self.refresh(documents, executable: executable, origins: origins, filters: filters, respond: respond)
+        }
+
+        // Drive's Recent page, signed in: Docs, Sheets and Slides newest-opened first; a PDF and a repeated file left out.
+        let all = try refresh { request in
+            asked.append(request)
+            return LiveFolderPluginResponse(status: 200, url: "https://drive.google.com/drive/recent", body: page)
+        }
+        guard case .success(let snapshot) = all else { fatalError("FAILED: Documents refresh failed: \(all)") }
+        check(asked.count == 1 && asked[0].url == "https://drive.google.com/drive/recent", "Documents reads Drive's Recent page once")
+        check(asked[0].headers?.keys.map { $0.lowercased() } == ["accept"], "Documents sends no header beyond Accept")
+        check(snapshot.items.map(\.id) == [slidesID, sheetID, docID], "Docs, Sheets and Slides come newest opened first, no PDF, no repeat")
+        check(snapshot.items.map(\.title) == ["Untitled", "Budget \"2027\" ∕ Q1", "Roadmap\\notes 計畫 'draft'"],
+              "titles keep their quotes, backslashes and other scripts; a blank one reads Untitled")
+        check(snapshot.items.map(\.url) == ["https://docs.google.com/presentation/d/\(slidesID)/edit",
+                                            "https://docs.google.com/spreadsheets/d/\(sheetID)/edit?usp=drivesdk",
+                                            "https://docs.google.com/document/d/\(docID)/edit"],
+              "each opens in its Google editor; an address that isn't the file's own Docs address is not followed")
+        check(snapshot.items.map(\.subtitle) == ["Google Slides", "Google Sheets", "Google Docs"], "each row says what it is")
+        check(snapshot.items[0].createdAt == Date(timeIntervalSince1970: 1_799_000_000), "the time is when the file was last opened")
+
+        // A switched-off kind stays out.
+        let docsOnly = try refresh(["docs"]) { _ in LiveFolderPluginResponse(status: 200, url: "https://drive.google.com/drive/recent", body: page) }
+        check((try? docsOnly.get().items.map(\.id)) == [docID], "only Google Docs when Sheets and Slides are off")
+
+        // At most 25 files.
+        let many = (0..<40).map { driveRow(String(format: "1DocDocDocDocDocDocDocDocDocDocDoc%06d", $0), "Doc \($0)", doc, opened: Double(1_790_000_000_000 - $0 * 1000)) }
+        let capped = try refresh { _ in LiveFolderPluginResponse(status: 200, url: "https://drive.google.com/drive/recent", body: driveRecentPage(many)) }
+        check((try? capped.get().items.count) == 25, "the folder keeps the 25 most recent files")
+
+        // Signed out: Google redirects to its sign-in page, which the session reports as 401, or serves a sign-in page.
+        check(code(try refresh { _ in LiveFolderPluginResponse(status: 401, url: "https://drive.google.com/drive/recent", body: "") }) == "notSignedIn",
+              "a redirect to Google's sign-in asks to sign in")
+        let signInPage = #"<a href="https://accounts.google.com/ServiceLogin?service=wise">Sign in</a>"#
+        check(code(try refresh { _ in LiveFolderPluginResponse(status: 200, url: "https://drive.google.com/drive/recent", body: signInPage) }) == "notSignedIn",
+              "a sign-in page asks to sign in")
+        check(code(try refresh { _ in LiveFolderPluginResponse(status: 200, url: "https://drive.google.com/", body: "<html>") }) == "notSignedIn",
+              "landing outside Drive's folders asks to sign in")
+        check(code(try refresh { _ in LiveFolderPluginResponse(status: 200, url: "https://drive.google.com/drive/recent", body: "<html>new Drive</html>") }) == "unexpectedPage",
+              "a Drive page without its file list is an unexpected page")
+        check(code(try refresh { _ in LiveFolderPluginResponse(status: 0, url: "https://drive.google.com/drive/recent", body: "") }) == "network",
+              "no answer is a network failure")
+        check(code(try refresh { _ in LiveFolderPluginResponse(status: 429, url: "https://drive.google.com/drive/recent", body: "") }) == "rateLimited",
+              "Too Many Requests is a rate limit")
+        // An empty Recent list is an empty folder, not an error.
+        let empty = try refresh { _ in LiveFolderPluginResponse(status: 200, url: "https://drive.google.com/drive/recent",
+                                                                 body: "<script>window['_DRIVE_ivd'] = '\\x5bnull,null\\x5d';</script>") }
+        check((try? empty.get().items.isEmpty) == true, "an empty Recent list is an empty folder")
+
+        let signIn = json(try invoke(documents, "signIn", input: ["settings": [:], "state": [:]], origins: [], executable: executable))
+        check((signIn["url"] as? String)?.hasPrefix("https://accounts.google.com/ServiceLogin") == true, "signing in opens Google's sign-in")
+        let described = json(try invoke(documents, "describe", input: [:], origins: [], executable: executable))
+        check(described["folderTitle"] as? String == "Documents", "the folder is called Documents")
+    }
+
+    /// Documents' Notion switch (#1918): the two calls Notion's own app makes, posted as JSON. Shapes measured 23 Dec 2026.
+    // promise: #1918
+    private static func documentsNotion(_ documents: LiveFolderPluginPackage, executable: URL) throws {
+        let origins = documents.manifest.sessionOrigins, posts = documents.manifest.sessionPosts ?? []
+        let drive = "https://drive.google.com/drive/recent", spaces = "https://app.notion.com/api/v3/getSpaces"
+        let recent = "https://app.notion.com/api/v3/getRecentPageVisits"
+        let home = "11111111-2222-4333-8444-555555555555", work = "66666666-7777-4888-9999-aaaaaaaaaaaa"
+        let trip = "0a1b2c3d-0000-4000-8000-000000000001", plan = "0a1b2c3d-0000-4000-8000-000000000002"
+        let blank = "0a1b2c3d-0000-4000-8000-000000000003"
+        let docID = "1AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-abcd"
+        let page = driveRecentPage([driveRow(docID, "Roadmap", "application/vnd.google-apps.document", opened: 1_797_000_000_000)])
+        func text(_ value: Any) -> String { String(data: try! JSONSerialization.data(withJSONObject: value), encoding: .utf8)! }
+        let account = text(["user": ["__version__": 3, "notion_user": [:], "space": [home: ["value": [:]], work: ["value": [:]]]]])
+        let visits: [String: Any] = [
+            home: ["pages": [["id": trip, "name": "Trip \"plan\" 計畫", "iconEmoji": "🧳", "visitedAt": 1_798_000_000_000],
+                             ["id": blank, "name": " ", "visitedAt": 1_795_000_000_000]], "recordMap": [:]],
+            work: ["pages": [["id": plan, "name": "Q1", "visitedAt": 1_796_000_000_000],
+                             ["id": trip, "name": "Trip again", "visitedAt": 1_794_000_000_000]]]
+        ]
+        var asked: [LiveFolderPluginRequest] = []
+        func answer(_ request: LiveFolderPluginRequest) -> LiveFolderPluginResponse {
+            asked.append(request)
+            if request.url == drive { return LiveFolderPluginResponse(status: 200, url: drive, body: page) }
+            if request.url == spaces { return LiveFolderPluginResponse(status: 200, url: spaces, body: account) }
+            let id = json(Data((request.json ?? "").utf8))["spaceId"] as? String ?? ""
+            return LiveFolderPluginResponse(status: 200, url: recent, body: text(visits[id] ?? [:]))
+        }
+        func refresh(_ filters: [String], respond: @escaping Respond) throws -> Result<LiveFolderPluginSnapshot, Failure> {
+            try Self.refresh(documents, executable: executable, origins: origins, posts: posts, filters: filters, respond: respond)
+        }
+
+        // Off until switched on: a folder as it was before asks Notion nothing.
+        let presentation = try JSONDecoder().decode(LiveFolderPluginPresentation.self,
+                                                    from: invoke(documents, "describe", input: [:], origins: [], executable: executable))
+        check(presentation.filters.first { $0.id == "notion" }?.enabledByDefault == false, "Notion is a switch in the folder's menu, off at first")
+        _ = try refresh(presentation.filters.filter(\.enabledByDefault).map(\.id), respond: answer)
+        check(asked.map(\.url) == [drive], "with Notion off, only Google is asked")
+
+        // On its own: every workspace's pages, newest opened first, each once.
+        asked = []
+        let alone = try refresh(["notion"], respond: answer)
+        guard case .success(let pages) = alone else { fatalError("FAILED: Notion refresh failed: \(alone)") }
+        check(asked.map(\.url).first == spaces && asked.count == 3 && asked.allSatisfy { $0.json != nil }, "Notion is asked with POSTs, Google not at all")
+        check(asked[0].json == "{}" && Set(asked.dropFirst().compactMap { json(Data($0.json!.utf8))["spaceId"] as? String }) == [home, work],
+              "each workspace is asked for its own pages")
+        check(pages.items.map(\.title) == ["Trip \"plan\" 計畫", "Q1", "Untitled"], "pages come newest opened first, a page in two workspaces once")
+        check(pages.items[0].url == "https://app.notion.com/p/0a1b2c3d000040008000000000000001", "a row opens the page by its id")
+        check(pages.items[0].subtitle == "Notion" && pages.items[0].createdAt == Date(timeIntervalSince1970: 1_798_000_000), "a row says Notion and when it was opened")
+
+        // With Google: one list, by when each was opened.
+        let both = try refresh(["docs", "notion"], respond: answer)
+        check((try? both.get().items.map(\.title)) == ["Trip \"plan\" 計畫", "Roadmap", "Q1", "Untitled"], "Google's files and Notion's pages share one list")
+
+        // Signed out of one: the other's rows, a row to sign in, and the missing service's rows kept.
+        func signedOut(of host: String) -> Respond {
+            { request in request.url.contains(host) ? LiveFolderPluginResponse(status: 401, url: request.url, body: "{}") : answer(request) }
+        }
+        let noNotion = try refresh(["docs", "notion"], respond: signedOut(of: "notion"))
+        guard case .success(let files) = noNotion else { fatalError("FAILED: signed out of Notion failed: \(noNotion)") }
+        check(files.items.map(\.title) == ["Roadmap"] && files.actions.map(\.url) == ["https://app.notion.com/login"], "signed out of Notion, Google's files stay and a row signs in")
+        check(files.preservedGroups == ["Notion"] && files.warning == "Sign in to Notion.", "Notion's rows aren't taken away by a sign-out")
+        let noGoogle = try refresh(["docs", "notion"], respond: signedOut(of: "google"))
+        check((try? noGoogle.get().preservedGroups) == ["Google Drive"] && (try? noGoogle.get().items.count) == 3, "and the other way round")
+        check(code(try refresh(["docs", "notion"], respond: signedOut(of: "https"))) == "notSignedIn", "signed out of both asks to sign in")
+        check(code(try refresh(["notion"], respond: signedOut(of: "notion"))) == "notSignedIn", "signed out of the only one asks to sign in")
+
+        // A failure that isn't a sign-out keeps the folder as it is, whichever service it was.
+        for (status, wanted) in [(0, "network"), (429, "rateLimited"), (500, "unexpectedPage")] {
+            check(code(try refresh(["docs", "notion"]) { request in
+                request.url == spaces ? LiveFolderPluginResponse(status: status, url: spaces, body: "") : answer(request)
+            }) == wanted, "Notion answering \(status) is \(wanted)")
+        }
+        // A workspace that refuses doesn't hold back the others; all of them refusing is a failure.
+        let left = try refresh(["notion"]) { request in
+            request.json?.contains(work) == true ? LiveFolderPluginResponse(status: 403, url: recent, body: "{}") : answer(request)
+        }
+        check((try? left.get().items.count) == 2, "a workspace you've left is skipped")
+        check(code(try refresh(["notion"]) { $0.url == recent ? LiveFolderPluginResponse(status: 403, url: recent, body: "{}") : answer($0) }) == "unexpectedPage",
+              "no workspace answering is not an empty folder")
+
+        let signIn = json(try invoke(documents, "signIn", input: ["filters": ["notion"]], origins: [], executable: executable))
+        check(signIn["url"] as? String == "https://app.notion.com/login", "a folder with only Notion signs in to Notion")
+        let google = json(try invoke(documents, "signIn", input: ["filters": ["docs", "notion"]], origins: [], executable: executable))
+        check((google["url"] as? String)?.hasPrefix("https://accounts.google.com/") == true, "with both, Google first")
+        let change = json(try invoke(documents, "pageChanged", input: ["url": "https://app.notion.com/p/x"], origins: [], executable: executable))
+        check(change["checkSignIn"] as? Bool == true, "opening Notion checks a folder that waits for a sign-in")
     }
 
     // MARK: GitLab

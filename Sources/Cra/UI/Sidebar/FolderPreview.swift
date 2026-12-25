@@ -44,12 +44,14 @@ final class FolderPreviewController {
         }
         if isOpen, !panelHovered { scheduleClose() }
         guard let (row, id) = folder, list.store.settings.folderPreviews, list.ui.draggingID == nil,
-              Self.canPreview(in: list.ui),
+              Self.canPreview(in: list),
               NSEvent.pressedMouseButtons == 0 else { return }
         let work = DispatchWorkItem { [weak self, weak row, weak list] in
             MainActor.assumeIsolated {
+                // A press during the wait may be a drag's: the preview would open under the row it lifts.
                 guard let self, let row, let list, row.isHovered, row.previewFolderID == id,
-                      Self.canPreview(in: list.ui), !list.store.isExpanded(id, window: list.ui.windowID) else { return }
+                      Self.canPreview(in: list), !list.store.isExpanded(id, window: list.ui.windowID),
+                      NSEvent.pressedMouseButtons == 0, list.ui.draggingID == nil else { return }
                 self.open(id, row: row, list: list)
             }
         }
@@ -58,8 +60,18 @@ final class FolderPreviewController {
         DispatchQueue.main.asyncAfter(deadline: .now() + FolderPreviewMetrics.openDelay, execute: work)
     }
 
-    private static func canPreview(in ui: SidebarUIState) -> Bool {
-        !ui.spaceSwipeTracking && ui.spaceSwipe == 0 && ui.libraryReveal == nil && ui.libraryPage == nil
+    private static func canPreview(in list: SpaceListView) -> Bool {
+        let ui = list.ui
+        return FolderPreviewPresence.opensOnHover(naming: isNaming(in: list.window),
+                                                  sidebarMoving: ui.spaceSwipeTracking || ui.spaceSwipe != 0,
+                                                  libraryShown: ui.libraryReveal != nil || ui.libraryPage != nil)
+    }
+
+    /// A row's or the space's name field has the keys in the sidebar's window.
+    private static func isNaming(in window: NSWindow?) -> Bool {
+        guard let editor = window?.firstResponder as? NSTextView, editor.isFieldEditor,
+              let field = editor.delegate as? NSTextField else { return false }
+        return field.delegate is SidebarRowView || field.delegate is SpaceHeaderView
     }
 
     /// The preview does not move with its folder row; remove it before the sidebar moves.
@@ -83,7 +95,7 @@ final class FolderPreviewController {
 
     private var panelHovered: Bool {
         guard let panel, panel.isVisible else { return false }
-        return panel.frame.contains(NSEvent.mouseLocation)
+        return panel.cardFrame.contains(NSEvent.mouseLocation)
     }
 
     func pointerEnteredPanel() { closeWork?.cancel() }
@@ -133,13 +145,13 @@ final class FolderPreviewController {
         var origin = NSPoint(x: x, y: rowRect.midY - size.height / 2)
         let bounds = host.parent?.frame ?? host.frame
         origin.y = max(min(origin.y, bounds.maxY - inset - size.height), bounds.minY + inset)
-        panel.setFrame(NSRect(origin: origin, size: size), display: true)
+        panel.place(card: NSRect(origin: origin, size: size))
         if panel.parent !== host {
             panel.parent?.removeChildWindow(panel)
             host.addChildWindow(panel, ordered: .above)
         }
         if !wasOpen { returnKeyWindow = NSApp.keyWindow === panel ? returnKeyWindow : NSApp.keyWindow }
-        panel.present()
+        panel.present(beside: host.sidebarSide)
         // The field takes the keys at once, as in Arc (its caret blinks as the preview opens).
         panel.makeKey()
         panel.preview.focusSearch()
@@ -162,6 +174,13 @@ final class FolderPreviewController {
     func debugOpen(_ id: UUID, row: SidebarRowView, list: SpaceListView) {
         open(id, row: row, list: list)
         extended = true
+        if folderID == id { panel?.debugLogMotion(opening: true) }
+    }
+
+    func debugClose() {
+        preview?.debugPointer(onRow: -1)
+        close()
+        panel?.debugLogMotion(opening: false)
     }
 
     /// `keepingNext`: a preview another folder's hover has on its way still comes. Moving straight to the
@@ -189,7 +208,8 @@ final class FolderPreviewController {
         if clickMonitor == nil {
             clickMonitor = NSEvent.addLocalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .otherMouseDown]) { [weak self] e in
                 MainActor.assumeIsolated {
-                    guard let self, let panel = self.panel, e.window !== panel else { return }
+                    guard let self, let panel = self.panel,
+                          !panel.owns(e) || !panel.preview.frame.contains(panel.location(of: e)) else { return }
                     // A click on the folder itself opens it; the preview just goes.
                     self.close(restoreFocus: false)
                 }
@@ -210,17 +230,21 @@ final class FolderPreviewController {
         resignObserver = nil
     }
 
-    /// Every tab under the folder (nested folders and splits included), most recently used first
-    /// (FolderPreviewState.allPossibleChildren, sorted by lastVisitDate).
+    /// Every tab under the folder (nested folders included), most recently used first
+    /// (FolderPreviewState.allPossibleChildren, sorted by lastVisitDate). A split's panes share one row (#2488).
     static func items(in folderID: UUID, store: SidebarStore, favicons: FaviconCache) -> [FolderPreviewItem] {
-        store.tabs(under: folderID).map { t in
-            let key = t.tab?.iconKey
-            let icon = favicons.image(forKey: key)
-            return FolderPreviewItem(id: t.id, title: t.displayTitle, url: t.tab?.url ?? "", icon: icon,
-                                     glyphDark: icon == nil ? nil : favicons.glyphIsDark(forKey: key),
-                                     lastVisit: t.tab?.timeLastActiveAt ?? t.createdAt, badged: t.isUnread)
+        FolderPreviewEntry.rows(store.tabs(under: folderID).map { t in
+            (.init(id: t.id, title: t.displayTitle, url: t.tab?.url ?? "",
+                   lastVisit: t.tab?.timeLastActiveAt ?? t.createdAt, unread: t.isUnread),
+             store.splitContaining(t.id).map { .init(id: $0.id, name: $0.title, focus: $0.split?.focusTabID) })
+        })
+        .map { entry in
+            FolderPreviewItem(entry: entry, icons: entry.panes.map { pane in
+                let key = store.item(pane.id)?.tab?.iconKey
+                let icon = favicons.image(forKey: key)
+                return .init(image: icon, glyphDark: icon == nil ? nil : favicons.glyphIsDark(forKey: key))
+            })
         }
-        .sorted { $0.lastVisit > $1.lastVisit }
     }
 
     // MARK: Actions
@@ -264,9 +288,17 @@ final class FolderPreviewController {
         if let copy = list.store.duplicateTab(id) { list.store.selectTab(copy.id, window: list.ui.windowID) }
     }
 
-    func archive(_ id: UUID) {
+    func duplicateSplit(_ id: UUID) {
         guard let list else { return }
-        list.store.archiveTab(id, reason: .manual)
+        close()
+        guard let copy = list.store.duplicateSplit(id, window: list.ui.windowID) else { return }
+        list.store.selectTab(copy.split?.focusTabID ?? copy.children.first, window: list.ui.windowID)
+    }
+
+    /// A tab, or every pane of a split.
+    func archive(_ tabs: [UUID]) {
+        guard let list else { return }
+        for id in tabs { list.store.archiveTab(id, reason: .manual) }
         guard let folderID, list.store.item(folderID) != nil else { return close() }
         let items = Self.items(in: folderID, store: list.store, favicons: list.favicons)
         if items.isEmpty { close() } else { panel?.preview.replaceItems(items) }
@@ -274,14 +306,14 @@ final class FolderPreviewController {
 }
 
 struct FolderPreviewItem: Equatable {
-    var id: UUID
-    var title: String
-    var url: String
-    var icon: NSImage?
-    var glyphDark: Bool?
-    var lastVisit: Date
-    /// Unread (FolderPreviewItem.isBadged).
-    var badged: Bool
+    struct Icon: Equatable {
+        var image: NSImage?
+        var glyphDark: Bool?
+    }
+    var entry: FolderPreviewEntry
+    /// One for each pane.
+    var icons: [Icon]
+    var id: UUID { entry.id }
 }
 
 /// Measured on Arc 1.171 (2x window captures and 120 fps recordings, 31 Oct 2026).
@@ -299,16 +331,18 @@ enum FolderPreviewMetrics {
     /// Favicon and magnifier centre, and where the text starts, from the panel's left edge.
     static let iconCenter: CGFloat = 20
     static let textX: CGFloat = 36
+    /// From one of a split's favicons to the next, and the room its hairline takes between two titles.
+    static let iconPitch: CGFloat = 20
+    static let titleGap: CGFloat = 13
     static let gapFromSidebar: CGFloat = 4
     static let windowInset: CGFloat = 18
-    /// The row turns hovered, 0.45 s later the preview fades in (90 ms, scaling up from 0.85 at
-    /// the middle of its left edge); it fades out over 80 ms as soon as the pointer is elsewhere.
-    static let openDelay: TimeInterval = 0.45
-    static let fadeIn: TimeInterval = 0.09
-    static let fadeOut: TimeInterval = 0.08
-    static let startScale: CGFloat = 0.85
+    // Leave time for the AppKit panel to appear within the observed hover delay.
+    static let openDelay: TimeInterval = 0.38
+    // At 2x in Arc 1.177, 80% size and zero opacity share one endpoint, full size and opacity the other.
+    static let motionDuration: TimeInterval = 0.1
+    static let hiddenScale: CGFloat = 0.8
     /// Crossing from the folder to the preview leaves both for a moment.
-    static let closeGrace: TimeInterval = 0.06
+    static let closeGrace: TimeInterval = 0.1
 
     /// One row is 98 pt; six and more stop at 320 and scroll. Filtering keeps the size.
     static func height(rows n: Int) -> CGFloat {
@@ -317,8 +351,9 @@ enum FolderPreviewMetrics {
 
     /// "15 hours ago", "1 week ago", as Arc words lastVisitDate.
     static func age(of date: Date, now: Date = Date()) -> String {
-        if now.timeIntervalSince(date) < 60 { return "Just now" }
+        if now.timeIntervalSince(date) < 60 { return L10n.tr("Just now") }
         let f = RelativeDateTimeFormatter()
+        f.locale = L10n.locale
         f.unitsStyle = .full
         f.dateTimeStyle = .numeric
         return f.localizedString(for: date, relativeTo: now)
@@ -326,9 +361,12 @@ enum FolderPreviewMetrics {
 }
 
 /// A borderless panel that can take the search field's keys without activating anything else.
-final class FolderPreviewPanel: NSPanel {
+final class FolderPreviewPanel: InWindowPanel {
     let preview = FolderPreviewView()
-    private let container = NSView()
+    private var side = SidebarSide.left
+    private var dismissal: UUID?
+    private static let motionKey = "folderPreviewMotion"
+    private static let shadowMargin: CGFloat = 24
 
     override var canBecomeKey: Bool { true }
     override var canBecomeMain: Bool { false }
@@ -339,60 +377,132 @@ final class FolderPreviewPanel: NSPanel {
         isFloatingPanel = false
         backgroundColor = .clear
         isOpaque = false
-        hasShadow = true
+        hasShadow = false
         hidesOnDeactivate = false
         isReleasedWhenClosed = false
         animationBehavior = .none
         collectionBehavior = [.fullScreenAuxiliary, .moveToActiveSpace]
+        let container = NSView()
         container.wantsLayer = true
-        preview.autoresizingMask = [.width, .height]
         container.addSubview(preview)
         contentView = container
+        // The panel has no WindowServer shadow. This one scales and fades with the card.
+        preview.layer?.opacity = 0
+        preview.layer?.shadowColor = NSColor.black.cgColor
+        preview.layer?.shadowOpacity = 0.32
+        preview.layer?.shadowRadius = 10
+        preview.layer?.shadowOffset = CGSize(width: 0, height: -4)
     }
 
     override func cancelOperation(_ sender: Any?) { FolderPreviewController.shared.close() }
 
-    func present() {
-        preview.frame = container.bounds
-        let w = frame.width, s = FolderPreviewMetrics.startScale
-        // Scale about the middle of the left edge (sublayerTransform works from the layer's centre).
-        let start = CATransform3DConcat(CATransform3DMakeScale(s, s, 1), CATransform3DMakeTranslation(-w / 2 * (1 - s), 0, 0))
-        alphaValue = 0
+    /// The content view is the shadow's margin around the card (#1927).
+    override var contentIsClearRoom: Bool { true }
+
+    var cardFrame: NSRect { frame.insetBy(dx: Self.shadowMargin, dy: Self.shadowMargin) }
+
+    func place(card: NSRect) {
+        let margin = Self.shadowMargin
+        setFrame(card.insetBy(dx: -margin, dy: -margin), display: false)
+        preview.frame = NSRect(origin: NSPoint(x: margin, y: margin), size: card.size)
+        let corner = FolderPreviewMetrics.corner
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        preview.layer?.shadowPath = CGPath(roundedRect: preview.bounds, cornerWidth: corner, cornerHeight: corner, transform: nil)
+        CATransaction.commit()
+    }
+
+    func present(beside side: SidebarSide) {
+        self.side = side
+        dismissal = nil
+        ignoresMouseEvents = false
+        if let layer = preview.layer {
+            animate(layer, from: (hiddenTransform(of: layer), 0), to: (CATransform3DIdentity, 1))
+        }
         orderFront(nil)
-        invalidateShadow()
-        if let layer = container.layer {
-            let a = CABasicAnimation(keyPath: "sublayerTransform")
-            a.fromValue = start
-            a.toValue = CATransform3DIdentity
-            a.duration = FolderPreviewMetrics.fadeIn
-            a.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            layer.add(a, forKey: "present")
-        }
-        NSAnimationContext.runAnimationGroup { ctx in
-            ctx.duration = FolderPreviewMetrics.fadeIn
-            animator().alphaValue = 1
-        }
+    }
+
+    private func hiddenTransform(of layer: CALayer) -> CATransform3D {
+        guard !ReduceMotion.isOn else { return CATransform3DIdentity }
+        let scale = FolderPreviewMetrics.hiddenScale
+        let edgeX: CGFloat = side == .left ? 0 : 1
+        // Keep the edge midpoint fixed relative to AppKit's backing-layer anchor.
+        var transform = CATransform3DMakeScale(scale, scale, 1)
+        transform.m41 = (edgeX - layer.anchorPoint.x) * layer.bounds.width * (1 - scale)
+        transform.m42 = (0.5 - layer.anchorPoint.y) * layer.bounds.height * (1 - scale)
+        return transform
+    }
+
+    private func animate(_ layer: CALayer, from: (transform: CATransform3D, opacity: Float),
+                         to: (transform: CATransform3D, opacity: Float),
+                         completion: (() -> Void)? = nil) {
+        let scale = CABasicAnimation(keyPath: "transform")
+        scale.fromValue = from.transform
+        scale.toValue = to.transform
+        scale.duration = FolderPreviewMetrics.motionDuration
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = from.opacity
+        fade.toValue = to.opacity
+        fade.duration = FolderPreviewMetrics.motionDuration
+        let motion = CAAnimationGroup()
+        motion.animations = [scale, fade]
+        motion.duration = FolderPreviewMetrics.motionDuration
+        motion.timingFunction = CAMediaTimingFunction(name: .easeInEaseOut)
+        CATransaction.begin()
+        CATransaction.setCompletionBlock(completion)
+        CATransaction.setDisableActions(true)
+        layer.opacity = to.opacity
+        layer.add(motion, forKey: Self.motionKey)
+        CATransaction.commit()
+    }
+
+    /// Scenarios: read the actual animation on the layer before its first frame.
+    func debugLogMotion(opening: Bool) {
+        guard let layer = preview.layer, let group = layer.animation(forKey: Self.motionKey) as? CAAnimationGroup,
+              let tracks = group.animations?.compactMap({ $0 as? CABasicAnimation }),
+              let scale = tracks.first(where: { $0.keyPath == "transform" }),
+              let fade = tracks.first(where: { $0.keyPath == "opacity" }),
+              let hidden = (opening ? scale.fromValue : scale.toValue) as? NSValue else { return }
+        let transform = hidden.caTransform3DValue
+        let midpoint = CGPoint(x: (side == .left ? 0 : layer.bounds.width) - layer.anchorPoint.x * layer.bounds.width,
+                              y: (0.5 - layer.anchorPoint.y) * layer.bounds.height)
+        let moved = midpoint.applying(CATransform3DGetAffineTransform(transform))
+        let fixed = abs(transform.m11 - 0.8) < 0.001 && hypot(moved.x - midpoint.x, moved.y - midpoint.y) < 0.01
+        let hiddenOpacity = (opening ? fade.fromValue : fade.toValue) as? Float
+        let coupled = hiddenOpacity == 0 && scale.duration == group.duration && fade.duration == group.duration
+        CraLog.note("folder preview \(opening ? "open" : "close") \(side.rawValue): fixed=\(fixed ? 1 : 0) coupled=\(coupled ? 1 : 0) visible=\(isVisible ? 1 : 0)")
     }
 
     func dismiss(animated: Bool) {
         // Off screen (its sidebar hid with it) there is nothing to fade, and a fade would leave it hanging from the
         // sidebar's panel until it ended (#1527).
-        if !animated || FolderPreviewPresence.goesAtOnce(visible: isVisible) {
-            parent?.removeChildWindow(self)
-            orderOut(nil)
+        guard animated, !FolderPreviewPresence.goesAtOnce(visible: isVisible), let layer = preview.layer else {
+            finishDismissal()
             return
         }
-        NSAnimationContext.runAnimationGroup({ ctx in
-            ctx.duration = FolderPreviewMetrics.fadeOut
-            animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
+        guard dismissal == nil else { return }
+        let id = UUID()
+        dismissal = id
+        ignoresMouseEvents = true
+        let current = layer.presentation() ?? layer
+        animate(layer, from: (current.transform, current.opacity), to: (hiddenTransform(of: layer), 0)) { [weak self] in
             MainActor.assumeIsolated {
                 // Opened again while it faded: leave it up.
-                guard let self, FolderPreviewController.shared.folderID == nil else { return }
-                self.parent?.removeChildWindow(self)
-                self.orderOut(nil)
+                guard let self, self.dismissal == id else { return }
+                self.finishDismissal()
             }
-        })
+        }
+    }
+
+    private func finishDismissal() {
+        dismissal = nil
+        parent?.removeChildWindow(self)
+        orderOut(nil)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        preview.layer?.opacity = 0
+        preview.layer?.removeAnimation(forKey: Self.motionKey)
+        CATransaction.commit()
     }
 }
 
@@ -454,14 +564,13 @@ final class FolderPreviewView: NSView, NSTextFieldDelegate {
         NotificationCenter.default.addObserver(self, selector: #selector(listScrolled), name: NSView.boundsDidChangeNotification, object: scroll.contentView)
         addSubview(scroll)
         // Arc: "No tabs matching that search 🤔", wrapping the emoji onto a second line.
-        empty.stringValue = "No tabs matching that search 🤔"
+        empty.stringValue = L10n.tr("No tabs matching that search 🤔")
         empty.font = .systemFont(ofSize: 13)
         empty.textColor = FolderPreviewColors.secondary
         empty.alignment = .center
         empty.isHidden = true
         addSubview(empty)
         // Two half-point rims: a grey outline, a faint light line inside it.
-        highlight.strokeColor = NSColor(white: 1, alpha: 0.2).cgColor
         for rim in [outline, highlight] {
             rim.fillColor = nil
             rim.lineWidth = 0.5
@@ -485,11 +594,12 @@ final class FolderPreviewView: NSView, NSTextFieldDelegate {
             shade.layer?.backgroundColor = FolderPreviewColors.shade.cgColor
             line.layer?.backgroundColor = FolderPreviewColors.hairline.cgColor
             outline.strokeColor = FolderPreviewColors.edge.cgColor
+            highlight.strokeColor = FolderPreviewColors.highlight.cgColor
         }
     }
 
     func show(title: String, items: [FolderPreviewItem], adds: Bool) {
-        field.placeholderAttributedString = NSAttributedString(string: "Search \(title)…", attributes: [
+        field.placeholderAttributedString = NSAttributedString(string: L10n.tr("Search \(title)…"), attributes: [
             .foregroundColor: FolderPreviewColors.secondary, .font: NSFont.systemFont(ofSize: 13),
         ])
         field.stringValue = ""
@@ -510,12 +620,8 @@ final class FolderPreviewView: NSView, NSTextFieldDelegate {
     // MARK: Filtering
 
     private func filter(keepSelection: Bool = false) {
-        let words = field.stringValue.lowercased().split(separator: " ").map(String.init)
         let previous = shown.indices.contains(selected) ? shown[selected].id : nil
-        shown = words.isEmpty ? items : items.filter { item in
-            let hay = (item.title + " " + item.url).lowercased()
-            return words.allSatisfy(hay.contains)
-        }
+        shown = items.filter { $0.entry.matches(field.stringValue) }
         selected = keepSelection ? (shown.firstIndex { $0.id == previous } ?? FolderPreviewRows.keyboardRow(selected, tabs: shown.count, adds: adds) ?? 0) : 0
         let count = shown.count + (adds ? 1 : 0)
         while rows.count < count {
@@ -544,7 +650,7 @@ final class FolderPreviewView: NSView, NSTextFieldDelegate {
         case #selector(NSResponder.moveUp(_:)): move(by: -1)
         case #selector(NSResponder.insertNewline(_:)):
             switch FolderPreviewRows.pick(selected, tabs: shown.count, adds: adds) {
-            case .tab(let i): FolderPreviewController.shared.pick(shown[i].id)
+            case .tab(let i): FolderPreviewController.shared.pick(shown[i].entry.opens)
             case .newTab: FolderPreviewController.shared.newTab()
             case nil: break
             }
@@ -555,7 +661,7 @@ final class FolderPreviewView: NSView, NSTextFieldDelegate {
     }
 
     private func move(by delta: Int) {
-        guard let i = FolderPreviewRows.keyboardRow(selected + delta, tabs: shown.count, adds: adds) else { return }
+        guard let i = FolderPreviewRows.step(from: selected, by: delta, tabs: shown.count, adds: adds) else { return }
         FolderPreviewController.shared.extended = true
         selected = i
         for (j, r) in rows.enumerated() { r.isSelected = j == i }
@@ -563,6 +669,15 @@ final class FolderPreviewView: NSView, NSTextFieldDelegate {
     }
 
     // MARK: Layout
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        // Drawn in the browser window (#1927) the material blurs the page under the preview, not the desktop (#2286).
+        blur.groundForOverlay(self)
+    }
+
+    /// cra://debug?overlayGround (#2286), its folder= part: what the material blurs, "within" the browser window or "behind" it.
+    var debugGround: String { blur.groundReadout }
 
     override func layout() {
         super.layout()
@@ -635,19 +750,23 @@ final class FolderPreviewView: NSView, NSTextFieldDelegate {
 
     fileprivate func menu(for row: FolderPreviewRowView) -> NSMenu? {
         guard let i = rows.firstIndex(where: { $0 === row }), shown.indices.contains(i) else { return nil }
-        let item = shown[i]
+        let entry = shown[i].entry
         let c = FolderPreviewController.shared
         let m = NSMenu()
         m.autoenablesItems = false
         c.extended = true
-        MenuItems.add(m, action: "copyURL", title: "Copy Link") {
+        MenuItems.add(m, action: "copyURL", title: entry.isSplit ? L10n.tr("Copy Links") : L10n.tr("Copy Link")) {
             NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(item.url, forType: .string)
+            NSPasteboard.general.setString(CleanURL.links(entry.panes.map(\.url).filter { !$0.isEmpty }), forType: .string)
         }
-        MenuItems.add(m, "Open in Split View") { c.openInSplitView(item.id) }
-        MenuItems.add(m, action: "duplicateTab", title: "Duplicate") { c.duplicate(item.id) }
+        if entry.isSplit {
+            MenuItems.add(m, L10n.tr("Duplicate")) { c.duplicateSplit(entry.id) }
+        } else {
+            MenuItems.add(m, L10n.tr("Open in Split View")) { c.openInSplitView(entry.id) }
+            MenuItems.add(m, action: "duplicateTab", title: L10n.tr("Duplicate")) { c.duplicate(entry.id) }
+        }
         m.addItem(.separator())
-        MenuItems.add(m, "Archive") { c.archive(item.id) }
+        MenuItems.add(m, FolderPreviewEntry.archiveTitle) { c.archive(entry.panes.map(\.id)) }
         return m
     }
 
@@ -662,6 +781,11 @@ final class FolderPreviewView: NSView, NSTextFieldDelegate {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             let fill = shade.layer?.backgroundColor.flatMap { NSColor(cgColor: $0) }
             CraLog.note("folder preview tones \(label): fill=\(tone(fill)) text=\(tone(field.textColor))")
+            func ink(_ color: CGColor?) -> String {
+                guard let color, let rgb = NSColor(cgColor: color)?.usingColorSpace(.sRGB) else { return "none" }
+                return "\(Int((rgb.redComponent * 255).rounded()))/\(Int((rgb.alphaComponent * 100).rounded()))"
+            }
+            CraLog.note("folder preview trim \(label): edge=\(ink(outline.strokeColor)) highlight=\(ink(highlight.strokeColor)) separator=\(ink(line.layer?.backgroundColor))")
         }
     }
 
@@ -681,10 +805,23 @@ final class FolderPreviewView: NSView, NSTextFieldDelegate {
     /// cra://debug?folderPreviewLit=<label>: the rows the pointer's highlight is on, and how far the
     /// list is scrolled.
     var debugLit: [Int] { rows.indices.filter { rows[$0].isHovered } }
+    /// cra://debug?folderPreviewSelected=: the keyboard's row.
+    var debugSelected: Int { selected }
     var debugTop: CGFloat { scroll.contentView.bounds.minY }
 
     /// cra://debug?folderPreviewRows=: each row's title as drawn, the + row's after its plus.
     var debugRows: [String] { rows.map(\.debugTitle) }
+
+    /// cra://debug?folderPreviewTips=: each row's tooltip, "-" for a row without one.
+    var debugTips: [String] { rows.map(\.debugTip) }
+
+    /// cra://debug?folderPreviewMenu=<n>: the nth row's menu, "-" for a separator; `press` picks the item of that title.
+    func debugMenu(row n: Int, press: String?) -> String {
+        guard rows.indices.contains(n), let menu = menu(for: rows[n]) else { return "none" }
+        let read = menu.items.map { $0.isSeparatorItem ? "-" : $0.title }.joined(separator: ", ")
+        if let i = menu.items.firstIndex(where: { $0.title == press }) { menu.performActionForItem(at: i) }
+        return read
+    }
 
     /// cra://debug?folderPreviewClick=<n>: the nth row clicked.
     func debugClick(row n: Int) {
@@ -696,13 +833,13 @@ private final class FlippedRowsView: NSView {
     override var isFlipped: Bool { true }
 }
 
-/// One tab in the preview: favicon, title and "15 hours ago". The pointer's highlight (the preview
-/// sets it) shows beside the keyboard's (Arc shows both at once, in the same fill). Or Dia's + row at the end of a
-/// group's: a plus where the favicon sits, in the magnifier's size and tone, and "New Tab".
+/// One tab in the preview: favicon, title and "15 hours ago", or a split with a favicon for each pane (#2488). The
+/// pointer's highlight (the preview sets it) shows beside the keyboard's (Arc shows both at once, in the same fill). Or
+/// Dia's + row at the end of a group's: a plus where the favicon sits, in the magnifier's size and tone, and "New Tab".
 final class FolderPreviewRowView: NSView {
     private weak var preview: FolderPreviewView?
     private let fill = CALayer()
-    private let favicon = SidebarFaviconView(size: 16)
+    private var favicons = [SidebarFaviconView(size: 16)]
     /// The + row's plus, rasterized once for each appearance in the magnifier's tone: the preview follows the browser's
     /// appearance (FolderPreviewColors), so refresh() picks the one for the row's.
     private static let plusImages = (light: plusImage(dark: false), dark: plusImage(dark: true))
@@ -725,7 +862,9 @@ final class FolderPreviewRowView: NSView {
     private let plus = CALayer()
     /// The + row: a click opens a new tab in the group, not a tab.
     private var opensNewTab = false
-    private let title = NSTextField.sidebarLabel(size: 13)
+    private var titles = [FolderPreviewRowView.titleLabel()]
+    /// Between a split's two titles, as in the open folder's row.
+    private let titleLine = NSView()
     private let age = NSTextField.sidebarLabel(size: 11)
     private let badge = CALayer()
     private var item: FolderPreviewItem?
@@ -739,10 +878,11 @@ final class FolderPreviewRowView: NSView {
         fill.cornerRadius = FolderPreviewMetrics.rowCorner
         fill.actions = ["backgroundColor": NSNull()]
         layer?.addSublayer(fill)
-        addSubview(favicon)
-        title.lineBreakMode = .byTruncatingTail
-        title.textColor = FolderPreviewColors.title
-        addSubview(title)
+        addSubview(favicons[0])
+        addSubview(titles[0])
+        titleLine.wantsLayer = true
+        titleLine.isHidden = true
+        addSubview(titleLine)
         age.textColor = FolderPreviewColors.secondary
         addSubview(age)
         badge.cornerRadius = 3
@@ -755,6 +895,23 @@ final class FolderPreviewRowView: NSView {
 
     required init?(coder: NSCoder) { fatalError() }
 
+    private static func titleLabel() -> NSTextField {
+        let label = NSTextField.sidebarLabel(size: 13)
+        label.lineBreakMode = .byTruncatingTail
+        label.textColor = FolderPreviewColors.title
+        return label
+    }
+
+    /// Rows are reused as the search changes the list: as many favicons and titles as this one has.
+    private func fit<V: NSView>(_ views: inout [V], to count: Int, make: () -> V) {
+        while views.count > count { views.removeLast().removeFromSuperview() }
+        while views.count < count {
+            let v = make()
+            views.append(v)
+            addSubview(v)
+        }
+    }
+
     override var isFlipped: Bool { true }
 
     override func viewDidChangeBackingProperties() {
@@ -766,13 +923,16 @@ final class FolderPreviewRowView: NSView {
     func show(_ item: FolderPreviewItem, now: Date, selected: Bool) {
         opensNewTab = false
         plus.isHidden = true
-        favicon.isHidden = false
         age.isHidden = false
         self.item = item
-        updateFavicon()
-        title.stringValue = item.title
-        age.stringValue = FolderPreviewMetrics.age(of: item.lastVisit, now: now)
-        badge.isHidden = !item.badged
+        fit(&favicons, to: item.icons.count) { SidebarFaviconView(size: 16) }
+        updateFavicons()
+        show(titles: item.entry.titles)
+        // Arc's rows carry the macOS tooltip with the tab's whole name, cut short in the row or not (Arc 1.177): live
+        // folder pull requests that start alike ("feat: [ABC-123] …") read the same up to the row's end.
+        toolTip = item.entry.tip
+        age.stringValue = FolderPreviewMetrics.age(of: item.entry.lastVisit, now: now)
+        badge.isHidden = !item.entry.unread
         isSelected = selected
         refresh()
         needsLayout = true
@@ -780,15 +940,21 @@ final class FolderPreviewRowView: NSView {
 
     override func viewDidChangeEffectiveAppearance() {
         super.viewDidChangeEffectiveAppearance()
-        updateFavicon()
+        updateFavicons()
         refresh()
     }
 
-    private func updateFavicon() {
+    private func show(titles texts: [String]) {
+        fit(&titles, to: texts.count, make: Self.titleLabel)
+        for (label, text) in zip(titles, texts) { label.stringValue = text }
+        titleLine.isHidden = texts.count < 2
+    }
+
+    private func updateFavicons() {
         guard let item else { return }
         var colors = SidebarColors()
         colors.isDark = FolderPreviewColors.isDark(effectiveAppearance)
-        favicon.show(item.icon, flip: item.glyphDark == colors.isDark, colors: colors)
+        for (view, icon) in zip(favicons, item.icons) { view.show(icon.image, flip: icon.glyphDark == colors.isDark, colors: colors) }
     }
 
     /// Dia's + row: "New Tab" after a plus, one line. ↑↓ select it as the last row, and with no tab found it is the
@@ -796,9 +962,10 @@ final class FolderPreviewRowView: NSView {
     func showNewTab(selected: Bool) {
         opensNewTab = true
         item = nil
-        favicon.isHidden = true
+        fit(&favicons, to: 0) { SidebarFaviconView(size: 16) }
         plus.isHidden = false
-        title.stringValue = "New Tab"
+        show(titles: [L10n.tr("New Tab")])
+        toolTip = nil
         age.stringValue = ""
         age.isHidden = true
         badge.isHidden = true
@@ -807,13 +974,21 @@ final class FolderPreviewRowView: NSView {
         needsLayout = true
     }
 
-    /// cra://debug?folderPreviewRows=: the title as drawn, after "+ " on the + row with its plus showing.
-    var debugTitle: String { (opensNewTab && !plus.isHidden ? "+ " : "") + title.stringValue }
+    /// cra://debug?folderPreviewTips=: the row's macOS tooltip, "-" without one.
+    var debugTip: String { toolTip ?? "-" }
+
+    /// cra://debug?folderPreviewRows=: the title as drawn, after "+ " on the + row with its plus showing. A split's as
+    /// "<favicons> icons: <title> | <title>".
+    var debugTitle: String {
+        let text = titles.map(\.stringValue).joined(separator: titleLine.isHidden ? " " : " | ")
+        return (opensNewTab && !plus.isHidden ? "+ " : favicons.count > 1 ? "\(favicons.count) icons: " : "") + text
+    }
 
     private func refresh() {
         effectiveAppearance.performAsCurrentDrawingAppearance {
             fill.backgroundColor = isSelected || isHovered ? FolderPreviewColors.rowFill.cgColor : nil
             badge.backgroundColor = FolderPreviewColors.title.cgColor
+            titleLine.layer?.backgroundColor = FolderPreviewColors.hairline.cgColor
         }
         plus.contents = FolderPreviewColors.isDark(effectiveAppearance) ? Self.plusImages.dark : Self.plusImages.light
     }
@@ -828,14 +1003,28 @@ final class FolderPreviewRowView: NSView {
         plus.frame = CGRect(x: m.iconCenter - 8, y: (m.rowFill - 16) / 2, width: 16, height: 16)
         plus.contentsScale = window?.backingScaleFactor ?? 2
         CATransaction.commit()
-        favicon.frame = NSRect(x: m.iconCenter - 8, y: (m.rowFill - 16) / 2, width: 16, height: 16)
+        for (i, favicon) in favicons.enumerated() {
+            favicon.frame = NSRect(x: m.iconCenter - 8 + CGFloat(i) * m.iconPitch, y: (m.rowFill - 16) / 2, width: 16, height: 16)
+        }
+        let textX = m.textX + CGFloat(max(0, favicons.count - 1)) * m.iconPitch
         let right = bounds.width - m.sideInset - (badge.isHidden ? 10 : 24)
-        let th = title.intrinsicContentSize.height, ah = age.intrinsicContentSize.height
+        let th = titles[0].intrinsicContentSize.height, ah = age.intrinsicContentSize.height
         // Arc: the title's caps start 8 pt into the row, the age line ends 35.5 pt in. The + row's one line is centred,
         // on a whole point.
         let top = opensNewTab ? ((m.rowFill - th) / 2).rounded() : (m.rowFill - th - ah) / 2
-        title.frame = NSRect(x: m.textX - SidebarText.inset, y: top, width: right - m.textX + 2 * SidebarText.inset, height: th)
-        age.frame = NSRect(x: m.textX - SidebarText.inset, y: top + th, width: right - m.textX + 2 * SidebarText.inset, height: ah)
+        if titles.count == 1 {
+            titles[0].frame = NSRect(x: textX - SidebarText.inset, y: top, width: right - textX + 2 * SidebarText.inset, height: th)
+        } else {
+            let widths = FolderPreviewEntry.widths(of: titles.map { $0.intrinsicContentSize.width.rounded(.up) - 2 * SidebarText.inset },
+                                                   room: right - textX, gap: m.titleGap)
+            var x = textX
+            for (i, (label, width)) in zip(titles, widths).enumerated() {
+                if i > 0 { titleLine.frame = NSRect(x: (x - m.titleGap / 2).rounded(.down), y: top + (th - 12) / 2, width: 1, height: 12) }
+                label.frame = NSRect(x: x - SidebarText.inset, y: top, width: width + 2 * SidebarText.inset, height: th)
+                x += width + m.titleGap
+            }
+        }
+        age.frame = NSRect(x: textX - SidebarText.inset, y: top + th, width: right - textX + 2 * SidebarText.inset, height: ah)
     }
 
     override func mouseUp(with event: NSEvent) {
@@ -845,7 +1034,7 @@ final class FolderPreviewRowView: NSView {
 
     /// A click: the tab comes to the front, or the + row opens a new tab in the group.
     func activate() {
-        if opensNewTab { FolderPreviewController.shared.newTab() } else if let id = item?.id { FolderPreviewController.shared.pick(id) }
+        if opensNewTab { FolderPreviewController.shared.newTab() } else if let id = item?.entry.opens { FolderPreviewController.shared.pick(id) }
     }
 
     override func mouseDown(with event: NSEvent) {}
