@@ -104,9 +104,12 @@ for kind in ("fcp", "ok", "shown"):
         sys.exit(f"heap: incomplete or repeated {kind} marks")
 with open(sys.argv[2]) as f:
     samples = {row["at"]: row["m"] for row in map(json.loads, f)}
+if max(e["t"] for e in events if e["kind"] == "fcp") >= min(e["t"] for e in events if e["kind"] == "visible"):
+    sys.exit("heap: first paint delayed until tab switching")
 for stage in ("loaded", "early", "settled"):
     sample = samples[stage]
-    print(f"{stage}: {sample['fpMB']:.1f} MiB, cumulative CPU {sample['cpuNs']/1e9:.3f} s")
+    renderer = sum(v for k, v in sample["kindsCpuNs"].items() if k == "renderer" or "Renderer" in k)
+    print(f"{stage}: {sample['fpMB']:.1f} MiB, cumulative CPU {sample['cpuNs']/1e9:.3f} s, renderer {renderer/1e9:.3f} s")
 for start, end in (("created", "fcp"), ("visible", "shown")):
     starts = {e["token"]: e["t"] for e in events if e["kind"] == start}
     times = sorted(e["t"] - starts[e["token"]] for e in events if e["kind"] == end)
