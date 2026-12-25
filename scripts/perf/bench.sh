@@ -17,6 +17,7 @@
 #   MODES="idle latency" (default; also procs, launch)  IDLE=<seconds> (default 30)  BENCH_ENV="K=V ..." (passed to Cra)
 #   BENCH_ARGS="--disable-features=X,Y" (Chromium switches on Cra's command line; Cra appends its own)
 #
+# BENCH_JS_FLAGS="--max-semi-space-size=8 --concurrent-marking-max-worker-num=2" keeps the V8 flags in one argument.
 # Compare builds with scripts/perf/rounds.sh (interleaved), read with scripts/perf/report.py.
 # Traps: test copies open on CRA_TEST_SCREEN; a display asleep or showing another Space gives their
 # windows no frames, so `caffeinate -d` and a screen that is on. A switch never shown counts as
@@ -41,8 +42,10 @@ run() {
   : > "$CMD"
   [ "$MODE" = latency ] || [ "$MODE" = launch ] && HITCH="$OUT/hitch.log"
   python3 -I -c 'import time; print(time.time() * 1000)' > "$OUT/t0"
+  set -- ${BENCH_ARGS:-}
+  if [ "${BENCH_JS_FLAGS+x}" = x ]; then set -- "$@" "--js-flags=$BENCH_JS_FLAGS"; fi
   env CRA_DATA_DIR="$DATA" CRA_COMMAND_FILE="$CMD" CRA_HITCH_LOG="$HITCH" CRA_TEST_BACKGROUND=1 ${BENCH_ENV:-} \
-    "$APP/Contents/MacOS/Cra" -ApplePersistenceIgnoreState YES --disable-backgrounding-occluded-windows --mute-audio ${BENCH_ARGS:-} \
+    "$APP/Contents/MacOS/Cra" -ApplePersistenceIgnoreState YES --disable-backgrounding-occluded-windows --mute-audio "$@" \
     > "$OUT/stdout.log" 2>&1 &
   local PID=$!
   for _ in $(seq 150); do grep -q "pid $PID reads commands" "$DATA"/cra*.log 2>/dev/null && break; sleep 0.2; done
@@ -86,8 +89,8 @@ run() {
 for m in ${MODES:-idle latency}; do
   run "$m"
   if [ "$m" = heap ]; then
-    python3 -I - "$ROOT_OUT/$m/marks.jsonl" <<'PYTHON' || exit 1
-import json, sys
+    python3 -I - "$ROOT_OUT/$m/marks.jsonl" "$ROOT_OUT/$m/result.jsonl" <<'PYTHON' || exit 1
+import json, statistics, sys
 from collections import Counter
 with open(sys.argv[1]) as f:
     events = [json.loads(line) for line in f]
@@ -99,6 +102,15 @@ if sum(created.values()) != 10 or {n for n, _ in created} != {f"heap-{i}" for i 
 for kind in ("fcp", "ok", "shown"):
     if pages(kind) != created:
         sys.exit(f"heap: incomplete or repeated {kind} marks")
+with open(sys.argv[2]) as f:
+    samples = {row["at"]: row["m"] for row in map(json.loads, f)}
+for stage in ("loaded", "early", "settled"):
+    sample = samples[stage]
+    print(f"{stage}: {sample['fpMB']:.1f} MiB, cumulative CPU {sample['cpuNs']/1e9:.3f} s")
+for start, end in (("created", "fcp"), ("visible", "shown")):
+    starts = {e["token"]: e["t"] for e in events if e["kind"] == start}
+    times = sorted(e["t"] - starts[e["token"]] for e in events if e["kind"] == end)
+    print(f"{start} to {end}: median {statistics.median(times):.1f} ms, max {max(times):.1f} ms")
 PYTHON
   fi
 done
