@@ -8,6 +8,8 @@
 #            requestAnimationFrame), each timed from the command's HitchMonitor mark.
 #   procs:   20 tabs, then each process's footprint and --type (procs.txt), and again a minute later
 #            (procs-later.txt: the GPU process lets go of hidden tabs' frames in between).
+#   heap: ten tabs with transient JS allocations. Compare the early footprint with the one after a minute.
+#         Check result.jsonl for CPU time and marks.jsonl for state and switch completion.
 #   launch:  start -> "launch: opened" in cra.log, and three new windows, each -> its first page's first
 #            contentful paint (timed from the newWindow command's HitchMonitor mark).
 #
@@ -55,6 +57,13 @@ run() {
     snap idle20-start; sleep "$IDLE"; snap idle20-end
     sleep 150; snap mem20settled; "$B/procs.sh" "$FP" $PID > "$OUT/procs20.txt"
     for i in $(seq 1 19); do send "cra://action/closeTab"; sleep 0.4; done; sleep 30; snap memback1
+  elif [ "$MODE" = heap ]; then
+    for i in $(seq 1 10); do send "cra://open?url=$PAGE?n=heap-$i"; sleep 1; done
+    sleep 3; snap loaded
+    sleep 10; snap early
+    sleep 50; snap settled
+    for i in $(seq 1 10); do send "cra://action/nextTab"; sleep 0.4; done
+    sleep 1
   elif [ "$MODE" = procs ]; then
     for i in $(seq 1 20); do send "cra://open?url=$PAGE?n=$i"; sleep 1.5; done; sleep 20
     "$B/procs.sh" "$FP" $PID > "$OUT/procs.txt"
@@ -74,5 +83,23 @@ run() {
   kill -KILL $PID 2>/dev/null; kill $SRV 2>/dev/null; wait $SRV 2>/dev/null
   cp "$DATA"/cra*.log "$OUT/" 2>/dev/null; rm -rf "$DATA"
 }
-for m in ${MODES:-idle latency}; do run "$m"; done
+for m in ${MODES:-idle latency}; do
+  run "$m"
+  if [ "$m" = heap ]; then
+    python3 -I - "$ROOT_OUT/$m/marks.jsonl" <<'PYTHON' || exit 1
+import json, sys
+from collections import Counter
+with open(sys.argv[1]) as f:
+    events = [json.loads(line) for line in f]
+def pages(kind):
+    return Counter((e["n"], e["token"]) for e in events if e["kind"] == kind)
+created = pages("created")
+if sum(created.values()) != 10 or {n for n, _ in created} != {f"heap-{i}" for i in range(1, 11)}:
+    sys.exit("heap: a page failed to load or reloaded")
+for kind in ("fcp", "ok", "shown"):
+    if pages(kind) != created:
+        sys.exit(f"heap: incomplete or repeated {kind} marks")
+PYTHON
+  fi
+done
 echo "done $ROOT_OUT"
