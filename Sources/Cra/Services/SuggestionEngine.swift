@@ -1382,6 +1382,18 @@ final class SuggestionEngine {
     nonisolated static func humanURL(_ url: String) -> String {
         // Chromium's pages read cra://, as Arc's read arc:// (#944).
         var s = ChromePageAddress.display(url)
+        // Avoid copying and counting an entire long URL for a 67-character preview.
+        // Fall back for Unicode and CRLF so clipping follows grapheme boundaries.
+        if s.utf8.count > 84 {
+            for p in ["https://www.", "http://www.", "https://", "http://", ""] where p.isEmpty || s.hasPrefix(p) {
+                let offset = p.utf8.count
+                if let clipped = s.utf8.withContiguousStorageIfAvailable({ bytes -> String? in
+                    for i in offset..<(offset + 73) where bytes[i] >= 128 || bytes[i] == 13 { return nil }
+                    return String(decoding: bytes[offset..<(offset + 67)], as: UTF8.self) + "…"
+                }) ?? nil { return clipped }
+                break
+            }
+        }
         for p in ["https://www.", "http://www.", "https://", "http://"] where s.hasPrefix(p) { s = String(s.dropFirst(p.count)); break }
         if s.hasSuffix("/") { s.removeLast() }
         if s.count > 70 { s = String(s.prefix(67)) + "…" }
